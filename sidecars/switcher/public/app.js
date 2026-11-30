@@ -76,7 +76,7 @@
       confirmSwitchMsg: '确认切换到「{name}」？将先备份当前账号并重启 Antigravity 窗口。',
       confirmSwitchBtn: '确认切换并重启',
       confirmSmartSwitchTitle: '按余量切换',
-      confirmSmartSwitchSnapshotMsg: '推荐切换到「{name}」（{quota}），将先备份当前账号并重启 Antigravity 窗口。',
+      confirmSmartSwitchSnapshotMsg: '推荐切换到「{name}」，将先备份当前账号并重启 Antigravity 窗口。',
       confirmSmartSwitchFallbackMsg: '推荐切换到最久未使用的「{name}」（暂无本地快照），将先备份当前账号并重启 Antigravity 窗口。',
       smartSwitchNoBackup: '暂无可切换的备用账号',
       smartSwitchNoHealthy: '所有备用账号本地估算均处于低额度，建议手动查看用量后再切换',
@@ -117,6 +117,10 @@
       guardSkipOnboardingLabel: '跳过重复条款弹窗',
       guardSkipOnboardingTip: '低风险：切号时同步更新本地引导记录，减少重复弹出的条款确认窗；关闭则不改动应用配置。',
       guardInfoLabel: '设置说明',
+      usageInlineWeekly: '周 {pct}%',
+      usageInline5h: '5h {pct}%',
+      usageInlineWeeklyEst: '周 ~100%',
+      usageInline5hEst: '5h ~100%',
       confirmNewLoginTitle: '添加账号',
       newLoginConfirmMsg: '将自动备份当前账号并重启 Antigravity，以未登录状态进入官方原生 Google 登录；登录完成后再点击「保存当前账号」纳入列表。',
       newLoginConfirmBtn: '确认并重启',
@@ -187,7 +191,7 @@
       confirmSwitchMsg: 'Switch to "{name}"? Your current session will be backed up before Antigravity restarts.',
       confirmSwitchBtn: 'Switch & Restart',
       confirmSmartSwitchTitle: 'Switch by Quota',
-      confirmSmartSwitchSnapshotMsg: 'Recommended: switch to "{name}" ({quota}). Your current session will be backed up before Antigravity restarts.',
+      confirmSmartSwitchSnapshotMsg: 'Recommended: switch to "{name}". Your current session will be backed up before Antigravity restarts.',
       confirmSmartSwitchFallbackMsg: 'Recommended: switch to least-recently-used "{name}" (no local snapshot yet). Your current session will be backed up before Antigravity restarts.',
       smartSwitchNoBackup: 'No backup accounts available to switch to.',
       smartSwitchNoHealthy: 'All backup accounts are locally estimated at low quota. Check usage manually before switching.',
@@ -228,6 +232,10 @@
       guardSkipOnboardingLabel: 'Skip Repeated Onboarding Modal',
       guardSkipOnboardingTip: 'Low risk: Updates the local onboarding state on switch to reduce repeated terms prompts; leave off to avoid modifying app settings.',
       guardInfoLabel: 'Setting details',
+      usageInlineWeekly: 'Wk {pct}%',
+      usageInline5h: '5h {pct}%',
+      usageInlineWeeklyEst: 'Wk ~100%',
+      usageInline5hEst: '5h ~100%',
       confirmNewLoginTitle: 'Add Account',
       newLoginConfirmMsg: 'Will back up your current account and restart Antigravity into official native Google sign-in. After signing in, click "Save Account" to add it to the list.',
       newLoginConfirmBtn: 'Confirm & Restart',
@@ -910,7 +918,7 @@
       msg.className = 'confirm-dialog-msg';
       msg.textContent = isSmartSwitch && selectionSource === 'unsnapshotted-fallback'
         ? t('confirmSmartSwitchFallbackMsg', { name })
-        : t(messageKey, { name, quota: isSmartSwitch ? formatSmartSwitchQuota(candidate) : '' });
+        : t(messageKey, { name });
       const row = document.createElement('div');
       row.className = 'confirm-actions';
       const removing = type === 'remove';
@@ -919,7 +927,21 @@
         : () => runSwitch(false);
       const submitClass = removing ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm';
       row.append(cancelBtn, createButton(t(submitKey), submitClass, submit, switching));
-      content.replaceChildren(msg, row);
+      const nodes = [msg];
+      if (isSmartSwitch && selectionSource !== 'unsnapshotted-fallback') {
+        const quotaSummary = formatSmartSwitchQuota(candidate);
+        if (quotaSummary) {
+          const summaryCard = document.createElement('div');
+          summaryCard.className = 'confirm-summary-card';
+          const summaryQuota = document.createElement('span');
+          summaryQuota.className = 'confirm-summary-quota';
+          summaryQuota.textContent = quotaSummary;
+          summaryCard.append(summaryQuota);
+          nodes.push(summaryCard);
+        }
+      }
+      nodes.push(row);
+      content.replaceChildren(...nodes);
     }
 
     dialog.setAttribute('aria-describedby', 'confirm-dialog-message');
@@ -1013,7 +1035,12 @@
     const buttonLabel = document.createElement('span');
     buttonLabel.className = 'usage-toggle-label';
     buttonMain.append(createIcon('gauge'), buttonLabel);
-    button.append(buttonMain, createIcon('chevron-right'));
+    const trail = document.createElement('span');
+    trail.className = 'usage-toggle-trail';
+    const inlineSummary = document.createElement('span');
+    inlineSummary.className = 'usage-inline-summary';
+    trail.append(inlineSummary, createIcon('chevron-right'));
+    button.append(buttonMain, trail);
     bar.append(button, popover);
     return bar;
   }
@@ -1185,6 +1212,7 @@
       item.append(content, usageBar);
     }
     updateAccountTier(item, acc.tierName);
+    renderUsageInlineSummary(item, acc);
 
     return item;
   }
@@ -1345,10 +1373,72 @@
     await guardSaveQueue;
   }
 
+  function extractInlineGeminiBuckets(usage) {
+    const groups = Array.isArray(usage?.groups) ? usage.groups : [];
+    let weeklyBucket = null;
+    let fiveHourBucket = null;
+    for (const grp of groups) {
+      if (!grp || typeof grp !== 'object') continue;
+      const isGeminiGroup = /gemini/i.test(String(grp.displayName || ''));
+      const buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
+      for (const bucket of buckets) {
+        if (!bucket || typeof bucket !== 'object') continue;
+        const bid = String(bucket.bucketId || '').trim().toLowerCase();
+        const win = String(bucket.window || '').trim().toLowerCase();
+        if (bid === 'gemini-weekly' || (!weeklyBucket && isGeminiGroup && win === 'weekly')) {
+          weeklyBucket = bucket;
+        } else if (bid === 'gemini-5h' || (!fiveHourBucket && isGeminiGroup && win === '5h')) {
+          fiveHourBucket = bucket;
+        }
+      }
+    }
+    return { weeklyBucket, fiveHourBucket };
+  }
+
+  function renderUsageInlineSummary(item, acc) {
+    const container = item?.querySelector('.usage-inline-summary');
+    if (!container) return;
+    const entry = acc ? state.usageById[acc.id] : null;
+    const hasUsableData = Boolean(
+      entry && entry.data && (acc.isActive || (entry.hasSnapshot && entry.source === 'snapshot'))
+    );
+    if (!hasUsableData) {
+      container.replaceChildren();
+      return;
+    }
+    const { weeklyBucket, fiveHourBucket } = extractInlineGeminiBuckets(entry.data);
+    const metrics = [];
+    for (const [win, bucket] of [['weekly', weeklyBucket], ['5h', fiveHourBucket]]) {
+      if (!bucket || bucket.disabled === true) continue;
+      const estimatedReset = bucket.estimatedReset === true;
+      const fraction = estimatedReset ? 1 : bucket.remainingFraction;
+      if (typeof fraction !== 'number' || !Number.isFinite(fraction)) continue;
+      const pct = Math.round(Math.min(1, Math.max(0, fraction)) * 100);
+      const tone = pct > 30 ? 'ok' : pct > 10 ? 'warn' : 'low';
+      const metric = document.createElement('span');
+      metric.className = estimatedReset ? 'usage-inline-metric usage-inline-metric-est' : 'usage-inline-metric';
+      if (estimatedReset) metric.title = t('usageEstimatedReset');
+      const dot = document.createElement('span');
+      dot.className = `usage-inline-dot usage-inline-dot-${tone}`;
+      dot.setAttribute('aria-hidden', 'true');
+      const label = document.createElement('span');
+      if (estimatedReset) {
+        label.textContent = t(win === 'weekly' ? 'usageInlineWeeklyEst' : 'usageInline5hEst');
+      } else {
+        label.textContent = t(win === 'weekly' ? 'usageInlineWeekly' : 'usageInline5h', { pct });
+      }
+      metric.append(dot, label);
+      metrics.push(metric);
+    }
+    container.replaceChildren(...metrics);
+  }
+
   function updateUsagePopover(id) {
     const popover = el(`usage-popover-${id}`);
     const account = state.data?.accounts?.find((acc) => acc.id === id);
     if (!popover || !account) return;
+    const item = el(`account-item-${id}`);
+    if (item) renderUsageInlineSummary(item, account);
     const restoreFocus = popover.contains(document.activeElement);
     const switching = Boolean(state.data?.switching || state.busy);
     popover.replaceChildren(createUsageCardNode(account, switching));
@@ -1651,7 +1741,7 @@
     el('smart-switch-btn').addEventListener('click', () => void selectSmartSwitch());
 
     for (const button of el('guard-settings-form').querySelectorAll('.info-tip-btn')) {
-      button.appendChild(createIcon('info'));
+      button.replaceChildren(createIcon('info'));
       if (!('interestForElement' in HTMLButtonElement.prototype)) bindTipFallback(button);
     }
     for (const [id, key] of GUARD_TOGGLES) {
