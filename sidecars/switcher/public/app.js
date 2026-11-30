@@ -117,6 +117,11 @@
       guardSkipOnboardingLabel: '跳过重复条款弹窗',
       guardSkipOnboardingTip: '低风险：切号时同步更新本地引导记录，减少重复弹出的条款确认窗；关闭则不改动应用配置。',
       guardInfoLabel: '设置说明',
+      guardGroupMonitoring: '额度监控',
+      guardGroupBehavior: '切号行为',
+      guardGroupAutomation: 'Agent 自动化与阈值',
+      usageInlineWeekly: '周 {pct}%',
+      usageInline5h: '5h {pct}%',
       confirmNewLoginTitle: '添加账号',
       newLoginConfirmMsg: '将自动备份当前账号并重启 Antigravity，以未登录状态进入官方原生 Google 登录；登录完成后再点击「保存当前账号」纳入列表。',
       newLoginConfirmBtn: '确认并重启',
@@ -228,6 +233,11 @@
       guardSkipOnboardingLabel: 'Skip Repeated Onboarding Modal',
       guardSkipOnboardingTip: 'Low risk: Updates the local onboarding state on switch to reduce repeated terms prompts; leave off to avoid modifying app settings.',
       guardInfoLabel: 'Setting details',
+      guardGroupMonitoring: 'Quota Monitoring',
+      guardGroupBehavior: 'Switch Behavior',
+      guardGroupAutomation: 'Agent Automation & Threshold',
+      usageInlineWeekly: 'Wk {pct}%',
+      usageInline5h: '5h {pct}%',
       confirmNewLoginTitle: 'Add Account',
       newLoginConfirmMsg: 'Will back up your current account and restart Antigravity into official native Google sign-in. After signing in, click "Save Account" to add it to the list.',
       newLoginConfirmBtn: 'Confirm & Restart',
@@ -782,6 +792,9 @@
     el('guard-auto-resume-tip').textContent = t('guardAutoResumeTip');
     el('guard-skip-onboarding-label').textContent = t('guardSkipOnboardingLabel');
     el('guard-skip-onboarding-tip').textContent = t('guardSkipOnboardingTip');
+    el('guard-group-monitoring').textContent = t('guardGroupMonitoring');
+    el('guard-group-behavior').textContent = t('guardGroupBehavior');
+    el('guard-group-automation').textContent = t('guardGroupAutomation');
     for (const button of el('guard-settings-form').querySelectorAll('.info-tip-btn')) {
       button.setAttribute('aria-label', t('guardInfoLabel'));
     }
@@ -919,7 +932,24 @@
         : () => runSwitch(false);
       const submitClass = removing ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm';
       row.append(cancelBtn, createButton(t(submitKey), submitClass, submit, switching));
-      content.replaceChildren(msg, row);
+      const nodes = [msg];
+      if (isSmartSwitch && selectionSource !== 'unsnapshotted-fallback') {
+        const quotaSummary = formatSmartSwitchQuota(candidate);
+        if (quotaSummary) {
+          const summaryCard = document.createElement('div');
+          summaryCard.className = 'confirm-summary-card';
+          const summaryName = document.createElement('span');
+          summaryName.className = 'confirm-summary-name';
+          summaryName.textContent = name;
+          const summaryQuota = document.createElement('span');
+          summaryQuota.className = 'confirm-summary-quota';
+          summaryQuota.textContent = quotaSummary;
+          summaryCard.append(summaryName, summaryQuota);
+          nodes.push(summaryCard);
+        }
+      }
+      nodes.push(row);
+      content.replaceChildren(...nodes);
     }
 
     dialog.setAttribute('aria-describedby', 'confirm-dialog-message');
@@ -1013,7 +1043,12 @@
     const buttonLabel = document.createElement('span');
     buttonLabel.className = 'usage-toggle-label';
     buttonMain.append(createIcon('gauge'), buttonLabel);
-    button.append(buttonMain, createIcon('chevron-right'));
+    const trail = document.createElement('span');
+    trail.className = 'usage-toggle-trail';
+    const inlineSummary = document.createElement('span');
+    inlineSummary.className = 'usage-inline-summary';
+    trail.append(inlineSummary, createIcon('chevron-right'));
+    button.append(buttonMain, trail);
     bar.append(button, popover);
     return bar;
   }
@@ -1185,6 +1220,9 @@
       item.append(content, usageBar);
     }
     updateAccountTier(item, acc.tierName);
+    if (state.usageById[acc.id]?.data) {
+      renderUsageInlineSummary(acc.id);
+    }
 
     return item;
   }
@@ -1345,10 +1383,41 @@
     await guardSaveQueue;
   }
 
+  function renderUsageInlineSummary(id) {
+    const item = el(`account-item-${id}`);
+    const container = item?.querySelector('.usage-inline-summary');
+    if (!container) return;
+    const entry = state.usageById[id];
+    const groups = Array.isArray(entry?.data?.groups) ? entry.data.groups : [];
+    const primary = groups[0];
+    const buckets = Array.isArray(primary?.buckets) ? primary.buckets : [];
+    const metrics = [];
+    for (const bucket of buckets) {
+      const win = String(bucket?.window || '').toLowerCase();
+      if (win !== 'weekly' && win !== '5h') continue;
+      const estimatedReset = bucket?.estimatedReset === true;
+      const fraction = estimatedReset ? 1 : bucket?.remainingFraction;
+      if (typeof fraction !== 'number' || !Number.isFinite(fraction)) continue;
+      const pct = Math.round(Math.min(1, Math.max(0, fraction)) * 100);
+      const tone = pct > 30 ? 'ok' : pct > 10 ? 'warn' : 'low';
+      const metric = document.createElement('span');
+      metric.className = 'usage-inline-metric';
+      const dot = document.createElement('span');
+      dot.className = `usage-inline-dot usage-inline-dot-${tone}`;
+      dot.setAttribute('aria-hidden', 'true');
+      const label = document.createElement('span');
+      label.textContent = t(win === 'weekly' ? 'usageInlineWeekly' : 'usageInline5h', { pct });
+      metric.append(dot, label);
+      metrics.push(metric);
+    }
+    container.replaceChildren(...metrics);
+  }
+
   function updateUsagePopover(id) {
     const popover = el(`usage-popover-${id}`);
     const account = state.data?.accounts?.find((acc) => acc.id === id);
     if (!popover || !account) return;
+    renderUsageInlineSummary(id);
     const restoreFocus = popover.contains(document.activeElement);
     const switching = Boolean(state.data?.switching || state.busy);
     popover.replaceChildren(createUsageCardNode(account, switching));
@@ -1651,7 +1720,7 @@
     el('smart-switch-btn').addEventListener('click', () => void selectSmartSwitch());
 
     for (const button of el('guard-settings-form').querySelectorAll('.info-tip-btn')) {
-      button.appendChild(createIcon('info'));
+      button.replaceChildren(createIcon('info'));
       if (!('interestForElement' in HTMLButtonElement.prototype)) bindTipFallback(button);
     }
     for (const [id, key] of GUARD_TOGGLES) {
