@@ -6,6 +6,14 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.7.2] - 2026-11-30
+
+### 优化
+
+- **扁平账号列表与排版层级收敛**：去除账号卡片的嵌套边框与大面积淡蓝底色，改为统一卡片容器内的细分割线列表，由带柔和光晕的绿色圆点与「当前使用」标识突出活跃账号；收拢全界面字号为 3 档基准并统一 `tabular-nums` 等宽数字，保持零伪粗体（`font-weight: 400`）与窄侧栏下的标题防溢出截断。
+- **行内 Gemini 余量摘要**：查看过账号用量后，在「查看用量」触发栏右侧直接展示带状态色点的周额度与 5 小时额度摘要（零额外后台请求，本地预计已重置诚实标为 `~100%`），在窄侧栏下同样保持可见，便于横向对比。
+- **「按余量切换」确认弹窗去重**：正文仅说明目标账号与重启行为，下方以克制中性卡片单独展示额度摘要，避免信息重复；补充对应前端回归单测（90/90 通过）。
+
 ## [0.7.1] - 2026-11-28
 
 ### 优化
@@ -142,6 +150,7 @@
 
 - 修复 macOS 下 `runInBackground` 默认值测试断言，并修正 CI 中 DER 证书序列号的正数规范编码（`a9e3bd3`）。
 
+[0.7.2]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.2
 [0.7.1]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.1
 [0.7.0]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.0
 [0.6.1]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.6.1

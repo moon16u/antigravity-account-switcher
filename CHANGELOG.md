@@ -6,6 +6,14 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-11-30
+
+### Changed
+
+- **Flatter account list & cleaner typography**: removed nested card borders and heavy active-row tinting in favor of hairline-divided rows inside a single surface, highlighting the active account via a soft-glow green dot and `Active` pill; consolidated body text into a 3-step scale with `tabular-nums`, kept strict `font-weight: 400`, and added clean ellipsis truncation for narrow-pane titles.
+- **Inline Gemini quota summary**: after inspecting an account's usage, displays compact weekly and 5h quota badges with status dots right on the `View Usage` bar (zero extra background requests; locally projected resets clearly marked as `~100%`), preserved even in narrow sidebars for quick side-by-side comparison.
+- **Deduplicated `Switch by Quota` confirmation modal**: keeps target account and restart notice in the message body while displaying the quota summary separately in a subtle neutral card, backed by new UI regression tests (90/90 passing).
+
 ## [0.7.1] - 2026-11-28
 
 ### Changed
@@ -142,6 +150,7 @@ Initial open-source release.
 
 - Fixed macOS `runInBackground` default test assertion and canonical positive DER certificate serial generation in CI (`a9e3bd3`).
 
+[0.7.2]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.2
 [0.7.1]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.1
 [0.7.0]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.0
 [0.6.1]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.6.1
