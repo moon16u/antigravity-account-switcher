@@ -112,7 +112,7 @@ button:disabled {
   container-type: inline-size;
   max-width: 680px;
   margin: 0 auto;
-  padding: 18px clamp(12px, 2.8vw, 18px) 24px;
+  padding: 15px clamp(12px, 2.8vw, 18px) 24px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -131,15 +131,16 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  min-height: 36px;
+  min-height: 32px;
   padding-inline: 2px;
 }
 
 .header-main {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .title {
@@ -149,16 +150,18 @@ button:disabled {
   letter-spacing: -0.025em;
   line-height: 1.2;
   color: var(--sw-fg);
+  min-width: 0;
 }
 
 .header-actions {
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
+  padding: 2px;
   border: 1px solid var(--sw-border);
   border-radius: 10px;
   background: var(--sw-card);
+  flex: none;
 }
 
 /* Live status chip */
@@ -172,6 +175,7 @@ button:disabled {
   font-weight: 400;
   line-height: 1.2;
   white-space: nowrap;
+  flex: none;
   border: 1px solid transparent;
 }
 
@@ -261,23 +265,27 @@ button:disabled {
 .pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 1px 7px;
+  gap: 6px;
+  padding: 2px 8px;
   border-radius: 999px;
   font-size: var(--sw-text-meta);
   font-weight: 400;
-  line-height: 1.35;
+  line-height: 1.3;
   white-space: nowrap;
 }
 
 .pill-active {
-  background: color-mix(in srgb, var(--sw-success) 12%, transparent);
+  background: color-mix(in srgb, var(--sw-success) 15%, transparent);
   color: var(--sw-success);
+}
+
+.pill-active .status-dot {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sw-success) 22%, transparent);
 }
 
 /* Unsaved current account strip (hidden once active account is saved) */
 .unsaved-banner {
-  margin: 12px 14px 4px;
+  margin: 12px 16px 4px;
   border: 1px solid color-mix(in srgb, var(--sw-primary) 28%, var(--sw-card));
   background: var(--sw-active-bg);
   border-radius: 10px;
@@ -395,18 +403,6 @@ summary:focus-visible {
 .btn-pill:hover:not(:disabled) {
   background: var(--sw-hover);
   border-color: color-mix(in srgb, var(--sw-fg) 22%, transparent);
-}
-
-/* Primary visual emphasis for Add Account in card header */
-#add-account-btn.btn-pill {
-  background: var(--sw-primary);
-  border-color: transparent;
-  color: var(--sw-primary-fg);
-}
-
-#add-account-btn.btn-pill:hover:not(:disabled) {
-  background: var(--sw-primary);
-  filter: brightness(1.07);
 }
 
 .btn-secondary {
@@ -540,7 +536,7 @@ summary:focus-visible {
 
 @media (max-width: 600px) {
   .notice {
-    top: 54px;
+    top: 52px;
     translate: 0 0;
     max-width: calc(100vw - 24px);
     border-radius: 10px;
@@ -578,11 +574,11 @@ summary:focus-visible {
 .account-item {
   border: 0;
   border-radius: 0;
-  padding: 14px 16px 10px;
+  padding: 13px 16px 8px;
   background: transparent;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   transition: background 150ms var(--sw-ease);
 }
 
@@ -592,14 +588,6 @@ summary:focus-visible {
 
 .account-item:hover {
   background: var(--sw-hover);
-}
-
-.account-item-active {
-  background: var(--sw-active-bg);
-}
-
-.account-item-active:hover {
-  background: color-mix(in srgb, var(--sw-primary) 9%, var(--sw-card));
 }
 
 .account-row {
@@ -631,12 +619,6 @@ summary:focus-visible {
   justify-content: center;
   flex: none;
   user-select: none;
-}
-
-.account-avatar-active {
-  background: color-mix(in srgb, var(--sw-primary) 16%, var(--sw-card));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sw-primary) 26%, transparent);
-  color: var(--sw-primary);
 }
 
 .account-text {
@@ -711,19 +693,20 @@ summary:focus-visible {
 
 /* Account usage bar & inline summary */
 .account-usage-bar {
-  padding-inline-start: 47px;
+  padding-top: 2px;
 }
 
 .usage-toggle-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   width: 100%;
-  padding: 5px 8px;
+  padding: 4px 6px;
   border: 0;
-  border-radius: 8px;
-  background: var(--sw-field);
+  border-radius: 7px;
+  background: transparent;
   color: var(--sw-fg-2);
   font-size: var(--sw-text-meta);
   font-weight: 400;
@@ -735,7 +718,7 @@ summary:focus-visible {
 .usage-toggle-btn:hover,
 .usage-toggle-btn:focus-visible,
 .usage-toggle-btn:has(+ .usage-popover:popover-open) {
-  background: var(--sw-fill);
+  background: var(--sw-hover);
   color: var(--sw-fg);
 }
 
@@ -757,6 +740,7 @@ summary:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  margin-inline-start: auto;
   min-width: 0;
   flex: 0 1 auto;
 }
@@ -764,7 +748,8 @@ summary:focus-visible {
 .usage-inline-summary {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   font-size: var(--sw-text-meta);
   font-variant-numeric: tabular-nums;
   color: var(--sw-fg-2);
@@ -775,6 +760,10 @@ summary:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+.usage-inline-metric-est {
+  color: var(--sw-success);
 }
 
 .usage-inline-dot {
@@ -797,7 +786,6 @@ summary:focus-visible {
   background: var(--sw-error);
 }
 
-.usage-toggle-btn > svg,
 .usage-toggle-trail > svg {
   width: 13px;
   height: 13px;
@@ -1115,25 +1103,15 @@ summary:focus-visible {
 }
 
 .confirm-summary-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: 10px;
-  background: var(--sw-active-bg);
-  border: 1px solid color-mix(in srgb, var(--sw-primary) 22%, transparent);
-}
-
-.confirm-summary-name {
-  font-size: var(--sw-text-body);
-  color: var(--sw-fg);
+  background: var(--sw-field);
+  border: 1px solid var(--sw-line);
 }
 
 .confirm-summary-quota {
   font-size: var(--sw-text-meta);
-  color: var(--sw-primary);
+  color: var(--sw-fg-2);
   font-variant-numeric: tabular-nums;
 }
 
@@ -1268,7 +1246,7 @@ summary:focus-visible {
 }
 
 .tool-body:has(.guard-list) {
-  padding: 6px 12px 2px;
+  padding: 2px 12px;
 }
 
 .guard-list {
@@ -1277,31 +1255,27 @@ summary:focus-visible {
   gap: 0;
 }
 
-.guard-group-heading {
-  padding: 10px 8px 4px;
-  font-size: var(--sw-text-meta);
-  color: var(--sw-fg-muted);
-  letter-spacing: 0.01em;
-}
-
-.guard-group-heading:first-child {
-  padding-top: 4px;
-}
-
 .guard-row {
   padding: 8px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
-  border-radius: 8px;
   transition: background 150ms var(--sw-ease);
+}
+
+.guard-row:first-child {
+  border-top-left-radius: 6px;
+  border-top-right-radius: 6px;
+}
+
+.guard-row:last-child {
+  border-bottom-left-radius: 6px;
+  border-bottom-right-radius: 6px;
 }
 
 .guard-row + .guard-row {
   border-block-start: 1px solid var(--sw-line);
-  border-top-left-radius: 0;
-  border-top-right-radius: 0;
 }
 
 .guard-row:hover {
@@ -1535,6 +1509,8 @@ summary:focus-visible {
   .title {
     font-size: 16px;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .account-row {
@@ -1548,12 +1524,12 @@ summary:focus-visible {
     padding-top: 2px;
   }
 
-  .account-usage-bar {
-    padding-inline-start: 0;
+  .usage-toggle-trail {
+    gap: 6px;
   }
 
   .usage-inline-summary {
-    display: none;
+    gap: 4px 6px;
   }
 }
 
@@ -1597,6 +1573,10 @@ summary:focus-visible {
   .usage-toggle-btn,
   .btn {
     transition: none;
+  }
+
+  .btn:active:not(:disabled) {
+    transform: none;
   }
 
   .guard-select::picker-icon {
