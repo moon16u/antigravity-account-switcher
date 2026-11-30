@@ -2638,6 +2638,43 @@ test('account usage uses a native anchored popover with a single borderless buck
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.usage-popover\[popover\][^}]*transition:\s*none/);
 });
 
+test('inline usage summary matches Gemini buckets honestly and smart-switch dialog avoids duplication', () => {
+  const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const js = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+
+  // Inline usage summary: passes item directly, clears stale content, matches Gemini buckets, filters disabled, distinguishes estimatedReset
+  assert.match(js, /function renderUsageInlineSummary\(item, acc\)/);
+  assert.match(js, /renderUsageInlineSummary\(item, acc\);/);
+  assert.match(js, /if \(!hasUsableData\) \{\s*container\.replaceChildren\(\);\s*return;\s*\}/);
+  assert.match(js, /bid === 'gemini-weekly'/);
+  assert.match(js, /bid === 'gemini-5h'/);
+  assert.match(js, /\/gemini\/i\.test/);
+  assert.match(js, /bucket\.disabled === true/);
+  assert.match(js, /usageInlineWeeklyEst:/);
+  assert.match(js, /usageInline5hEst:/);
+  assert.match(js, /usage-inline-metric-est/);
+
+  // Narrow container keeps inline usage summary visible and truncates title cleanly
+  const narrowBlock = css.match(/@container \(max-width: 420px\)\s*\{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(narrowBlock);
+  assert.doesNotMatch(narrowBlock, /\.usage-inline-summary\s*\{[^}]*display:\s*none/);
+  assert.match(narrowBlock, /\.title\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/);
+
+  // Smart-switch dialog deduplicates message and shows quota-only summary card
+  assert.match(js, /confirmSmartSwitchSnapshotMsg: '推荐切换到「\{name\}」，将先备份当前账号并重启 Antigravity 窗口。'/);
+  assert.match(js, /confirmSmartSwitchSnapshotMsg: 'Recommended: switch to "\{name\}"\. Your current session will be backed up before Antigravity restarts\.'/);
+  assert.match(js, /summaryCard\.className = 'confirm-summary-card'/);
+  assert.doesNotMatch(js, /confirm-summary-name/);
+
+  // Visual restraint & accessibility regressions: flat guard settings, no blue active card/button fill, reduced-motion active transform
+  assert.doesNotMatch(html, /guard-group-/);
+  assert.doesNotMatch(css, /\.guard-group-heading/);
+  assert.doesNotMatch(css, /#add-account-btn\.btn-pill\b/);
+  assert.doesNotMatch(css, /\.account-item-active\b/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.btn:active:not\(:disabled\)\s*\{\s*transform:\s*none;/);
+});
+
 test('worker changes onboarding only with opt-in and applies the pause only during a real switch', async (t) => {
   const { env, paths, root } = makeSandbox(t);
   const target = savedAccount(paths, 'target@example.com');
