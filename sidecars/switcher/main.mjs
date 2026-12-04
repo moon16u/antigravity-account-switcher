@@ -76,6 +76,11 @@ const ERROR_MESSAGES = Object.freeze({
   UPDATE_ARCHIVE_UNSAFE_SYMLINK: '更新包包含符号链接，已拒绝应用。',
   UPDATE_MANIFEST_MISMATCH: '更新包清单校验不匹配，已中止更新。',
   UPDATE_INVALID_TAG: '目标版本标签格式无效。',
+  UPDATE_FETCH_UNAVAILABLE: '当前运行环境不支持网络请求，无法检查更新。',
+  INVALID_LOCAL_VERSION: '本地插件清单版本号格式无效，无法检查更新。',
+  UPDATE_GIT_STATUS_FAILED: '检查本地 Git 仓库状态失败，请确认 Git 可用后重试。',
+  UPDATE_GIT_FETCH_FAILED: '拉取远程 Git Release 标签失败，请检查网络或代理设置后重试。',
+  UPDATE_GIT_CHECKOUT_FAILED: '切换到目标 Git Release 标签失败，请手动更新。',
 });
 
 async function loadSidecarSdk() {
@@ -172,6 +177,13 @@ export async function createApp(options = {}) {
   const settingsLimit = createRateLimiter(options.settingsLimit ?? 25, 60_000);
   const updateLimit = createRateLimiter(options.updateLimit ?? 10, 60_000);
   const pluginRoot = options.pluginRoot || PLUGIN_ROOT;
+  const runningPluginVersion = (() => {
+    try {
+      return getCurrentPluginVersion(pluginRoot);
+    } catch {
+      return '';
+    }
+  })();
   const checkUpdateFn = options.checkUpdateFn || (() => checkForPluginUpdate({ pluginRoot }));
   const applyUpdateFn = options.applyUpdateFn || ((targetTag) => applyPluginUpdate({ pluginRoot, targetTag }));
   let updateInProgress = false;
@@ -254,13 +266,7 @@ export async function createApp(options = {}) {
       vaultKeySource: getVaultKeySource(paths, env),
       logs: readRecentLogs(paths, 30),
       settings: loadGuardSettings(paths),
-      pluginVersion: (() => {
-        try {
-          return getCurrentPluginVersion(pluginRoot);
-        } catch {
-          return '';
-        }
-      })(),
+      pluginVersion: runningPluginVersion,
       quotaAlert: readQuotaAlertSnapshot(paths),
       switching: switchInProgress,
     };
@@ -547,7 +553,10 @@ export async function createApp(options = {}) {
     const blocked = requireSecurityGate(writeLimit);
     if (blocked) return blocked;
     if (switchInProgress) {
-      return jsonResponse({ error: '正在执行切号流程，请等待窗口重启完成。' }, 409);
+      return jsonResponse(
+        { error: mode === 'restart' ? '正在执行重启或切号流程，请等待窗口重启完成。' : '正在执行切号流程，请等待窗口重启完成。' },
+        409
+      );
     }
     switchInProgress = true;
     try {
@@ -559,7 +568,10 @@ export async function createApp(options = {}) {
             {
               ok: false,
               code: 'ACTIVE_WORK_RUNNING',
-              error: '检测到当前仍有对话或子进程正在运行，已暂停切换，请先结束后重试。',
+              error:
+                mode === 'restart'
+                  ? '检测到当前仍有对话或子进程正在运行，已暂停重启，请先结束后重试。'
+                  : '检测到当前仍有对话或子进程正在运行，已暂停切换，请先结束后重试。',
               activeWork,
             },
             409
@@ -603,7 +615,7 @@ export async function createApp(options = {}) {
         tokenStoreOpts,
         context: jobContext,
         syncOnboarding: Boolean(settings.skipOnboardingPrompt),
-        relaunchPauseMs: computeNaturalPauseMs({ enabled: settings.naturalPauseEnabled }),
+        relaunchPauseMs: mode === 'restart' ? 0 : computeNaturalPauseMs({ enabled: settings.naturalPauseEnabled }),
       });
       await spawnWorker(job.jobPath, paths.dataDir);
       stateIdentity = null;
@@ -645,7 +657,8 @@ export async function createApp(options = {}) {
         return jsonResponse(result);
       } catch (err) {
         const mapped = mapError(err);
-        return jsonResponse({ error: mapped.error, code: err?.message || 'UPDATE_CHECK_FAILED' }, mapped.status);
+        const safeCode = typeof err?.message === 'string' && Object.hasOwn(ERROR_MESSAGES, err.message) ? err.message : undefined;
+        return jsonResponse(safeCode ? { error: mapped.error, code: safeCode } : { error: mapped.error }, mapped.status);
       }
     },
     'POST'
@@ -674,7 +687,8 @@ export async function createApp(options = {}) {
         return jsonResponse(result);
       } catch (err) {
         const mapped = mapError(err);
-        return jsonResponse({ error: mapped.error, code: err?.message || 'UPDATE_APPLY_FAILED' }, mapped.status);
+        const safeCode = typeof err?.message === 'string' && Object.hasOwn(ERROR_MESSAGES, err.message) ? err.message : undefined;
+        return jsonResponse(safeCode ? { error: mapped.error, code: safeCode } : { error: mapped.error }, mapped.status);
       } finally {
         updateInProgress = false;
       }

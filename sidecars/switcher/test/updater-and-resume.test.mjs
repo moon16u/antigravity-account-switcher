@@ -1,17 +1,26 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
+import { createApp } from '../main.mjs';
 import { resumeConversationAfterRelaunch, runWorker } from '../switcher-worker.mjs';
 import {
   applyPluginUpdate,
   checkForPluginUpdate,
   compareSemver,
+  parseTarArchive,
   validateTarEntries,
 } from '../updater.mjs';
-import { isValidConversationId, prepareSwitchJob, readRecentLogs, resolvePaths } from '../vault.mjs';
+import {
+  decryptPayload,
+  getOrCreateKey,
+  isValidConversationId,
+  prepareSwitchJob,
+  readRecentLogs,
+  resolvePaths,
+} from '../vault.mjs';
 
 function makeTempDir(t, prefix = 'agy-updater-test-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -33,6 +42,86 @@ function makeSandboxPaths(t) {
   };
   const paths = resolvePaths(env, { dataDir, useKeyring: false });
   return { root, env, paths };
+}
+
+function buildTarHeader({ name, size = 0, typeflag = '0', linkname = '', mode = '0000644' }) {
+  const header = Buffer.alloc(512, 0);
+  Buffer.from(name, 'utf8').copy(header, 0, 0, 100);
+  Buffer.from(`${mode}\0`, 'ascii').copy(header, 100);
+  Buffer.from('0000000\0', 'ascii').copy(header, 108);
+  Buffer.from('0000000\0', 'ascii').copy(header, 116);
+  Buffer.from(`${size.toString(8).padStart(11, '0')}\0`, 'ascii').copy(header, 124);
+  Buffer.from('00000000000\0', 'ascii').copy(header, 136);
+  header.fill(0x20, 148, 156);
+  header[156] = typeflag.charCodeAt(0);
+  if (linkname) {
+    Buffer.from(linkname, 'utf8').copy(header, 157, 0, 100);
+  }
+  Buffer.from('ustar\0', 'ascii').copy(header, 257);
+  Buffer.from('00', 'ascii').copy(header, 263);
+
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) sum += header[i];
+  Buffer.from(`${sum.toString(8).padStart(6, '0')}\0 `, 'ascii').copy(header, 148);
+  return header;
+}
+
+function buildTar(entries) {
+  const chunks = [];
+  for (const entry of entries) {
+    const content = entry.content ? Buffer.from(entry.content) : Buffer.alloc(0);
+    chunks.push(
+      buildTarHeader({
+        name: entry.name,
+        size: content.length,
+        typeflag: entry.typeflag ?? '0',
+        linkname: entry.linkname ?? '',
+        mode: entry.typeflag === '5' ? '0000755' : '0000644',
+      })
+    );
+    if (content.length > 0) {
+      chunks.push(content);
+      const rem = content.length % 512;
+      if (rem !== 0) chunks.push(Buffer.alloc(512 - rem, 0));
+    }
+  }
+  chunks.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(chunks);
+}
+
+function buildTarGz(entries) {
+  return gzipSync(buildTar(entries));
+}
+
+function createFakeSidecarSdk() {
+  class SdkResponse {
+    constructor(body, init = {}) {
+      this.body = body;
+      this.status = init.status ?? 200;
+      this.headers = init.headers ?? {};
+      this.contentType = init.contentType ?? 'application/json';
+    }
+    json() {
+      return JSON.parse(String(this.body));
+    }
+  }
+  class SidecarApp {
+    routes = new Map();
+    page(path, handler) {
+      this.api(path, handler, 'GET');
+    }
+    api(path, handler, method = 'POST') {
+      this.routes.set(`${method} ${path}`, handler);
+    }
+    async invoke(method, path, body = {}) {
+      const handler = this.routes.get(`${method} ${path}`);
+      assert.ok(handler, `missing route ${method} ${path}`);
+      return await handler(body);
+    }
+    async run() {}
+    async close() {}
+  }
+  return { SidecarApp, Response: SdkResponse };
 }
 
 test('isValidConversationId accepts standard and prefixed IDs while rejecting traversal and prototype keys', () => {
@@ -145,6 +234,35 @@ test('compareSemver and validateTarEntries enforce strict semver and safe archiv
   assert.throws(() => validateTarEntries(['root-a/a.txt', 'root-b/b.txt']), /UPDATE_ARCHIVE_INVALID/);
 });
 
+test('parseTarArchive rejects symlink and hardlink entries before touching disk', () => {
+  const symlinkTar = buildTar([
+    { name: 'repo-v0.7.3/', typeflag: '5' },
+    { name: 'repo-v0.7.3/escape', typeflag: '2', linkname: '/tmp' },
+    { name: 'repo-v0.7.3/escape/pwned.txt', typeflag: '0', content: 'evil' },
+  ]);
+  assert.throws(() => parseTarArchive(symlinkTar), /UPDATE_ARCHIVE_UNSAFE_SYMLINK/);
+
+  const hardlinkTar = buildTar([
+    { name: 'repo-v0.7.3/', typeflag: '5' },
+    { name: 'repo-v0.7.3/hard', typeflag: '1', linkname: '/etc/passwd' },
+  ]);
+  assert.throws(() => parseTarArchive(hardlinkTar), /UPDATE_ARCHIVE_UNSAFE_SYMLINK/);
+
+  const paxComment = '52 comment=1234567890abcdef1234567890abcdef12345678\n';
+  const paxTar = buildTar([
+    { name: 'pax_global_header', typeflag: 'g', content: paxComment },
+    { name: 'repo-v0.7.3/', typeflag: '5' },
+    {
+      name: 'repo-v0.7.3/plugin.json',
+      typeflag: '0',
+      content: JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.3' }),
+    },
+  ]);
+  const parsed = parseTarArchive(paxTar);
+  assert.equal(parsed.topDir, 'repo-v0.7.3');
+  assert.equal(parsed.files.has('plugin.json'), true);
+});
+
 test('checkForPluginUpdate parses GitHub releases/latest redirect header cleanly', async (t) => {
   const pluginDir = makeTempDir(t, 'agy-plugin-check-');
   writeFileSync(
@@ -180,38 +298,63 @@ test('checkForPluginUpdate parses GitHub releases/latest redirect header cleanly
   assert.equal(same.hasUpdate, false);
 });
 
-test('applyPluginUpdate updates archive installs safely and rejects dirty git worktrees', async (t) => {
+test('applyPluginUpdate updates archive installs safely, follows allowlisted redirects, and rejects dirty git worktrees', async (t) => {
   const work = makeTempDir(t, 'agy-plugin-apply-');
   const pluginDir = join(work, 'plugin');
-  const stageDir = join(work, 'stage', 'antigravity-account-switcher-0.7.3');
   mkdirSync(join(pluginDir, 'scripts'), { recursive: true });
-  mkdirSync(join(stageDir, 'scripts'), { recursive: true });
-
   writeFileSync(
     join(pluginDir, 'plugin.json'),
     JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.2' })
   );
   writeFileSync(join(pluginDir, 'scripts', 'quota-hook.mjs'), '// old\n');
 
-  writeFileSync(
-    join(stageDir, 'plugin.json'),
-    JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.3' })
-  );
-  writeFileSync(join(stageDir, 'scripts', 'quota-hook.mjs'), '// updated 0.7.3\n');
+  const tarGz = buildTarGz([
+    { name: 'antigravity-account-switcher-0.7.3/', typeflag: '5' },
+    {
+      name: 'antigravity-account-switcher-0.7.3/plugin.json',
+      typeflag: '0',
+      content: JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.3' }),
+    },
+    {
+      name: 'antigravity-account-switcher-0.7.3/scripts/quota-hook.mjs',
+      typeflag: '0',
+      content: '// updated 0.7.3\n',
+    },
+  ]);
 
-  const tarball = join(work, 'v0.7.3.tar.gz');
-  execFileSync('tar', ['-czf', tarball, '-C', join(work, 'stage'), 'antigravity-account-switcher-0.7.3']);
-  const tarBuf = readFileSync(tarball);
-
+  let calls = 0;
   const res = await applyPluginUpdate({
     pluginRoot: pluginDir,
     targetTag: 'v0.7.3',
-    fetchFn: async () => ({
-      ok: true,
-      arrayBuffer: async () => tarBuf.buffer.slice(tarBuf.byteOffset, tarBuf.byteOffset + tarBuf.byteLength),
-    }),
+    fetchFn: async (url, init) => {
+      assert.equal(init.redirect, 'manual');
+      calls += 1;
+      if (calls === 1) {
+        assert.match(url, /^https:\/\/github\.com\//);
+        return {
+          status: 302,
+          headers: new Headers({
+            location: 'https://codeload.github.com/moon16u/antigravity-account-switcher/tar.gz/refs/tags/v0.7.3',
+          }),
+        };
+      }
+      assert.match(url, /^https:\/\/codeload\.github\.com\//);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(tarGz.length) }),
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(tarGz.subarray(0, 20));
+            controller.enqueue(tarGz.subarray(20));
+            controller.close();
+          },
+        }),
+      };
+    },
   });
   assert.equal(res.ok, true);
+  assert.equal(res.alreadyLatest, false);
   assert.equal(res.previousVersion, '0.7.2');
   assert.equal(res.updatedVersion, '0.7.3');
   assert.equal(res.restartRequired, true);
@@ -233,4 +376,198 @@ test('applyPluginUpdate updates archive installs safely and rejects dirty git wo
       }),
     /UPDATE_DIRTY_WORKTREE/
   );
+});
+
+test('applyPluginUpdate rejects disallowed redirect hosts, oversize streams, and downgrade/same-version targetTag', async (t) => {
+  const pluginDir = makeTempDir(t, 'agy-plugin-hardening-');
+  writeFileSync(
+    join(pluginDir, 'plugin.json'),
+    JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.2' })
+  );
+
+  // 1. Downgrade & same-version targetTag -> no-op alreadyLatest
+  let fetchCalled = false;
+  const sameRes = await applyPluginUpdate({
+    pluginRoot: pluginDir,
+    targetTag: 'v0.7.2',
+    fetchFn: async () => {
+      fetchCalled = true;
+      throw new Error('should not fetch');
+    },
+  });
+  assert.equal(sameRes.ok, true);
+  assert.equal(sameRes.alreadyLatest, true);
+  assert.equal(sameRes.restartRequired, false);
+  assert.equal(fetchCalled, false);
+
+  const downgradeRes = await applyPluginUpdate({
+    pluginRoot: pluginDir,
+    targetTag: 'v0.7.1',
+    fetchFn: async () => {
+      fetchCalled = true;
+      throw new Error('should not fetch');
+    },
+  });
+  assert.equal(downgradeRes.ok, true);
+  assert.equal(downgradeRes.alreadyLatest, true);
+  assert.equal(downgradeRes.restartRequired, false);
+  assert.equal(fetchCalled, false);
+
+  // 2. Disallowed redirect host must be rejected
+  await assert.rejects(
+    () =>
+      applyPluginUpdate({
+        pluginRoot: pluginDir,
+        targetTag: 'v0.7.3',
+        fetchFn: async () => ({
+          status: 302,
+          headers: new Headers({ location: 'https://evil.example.com/payload.tar.gz' }),
+        }),
+      }),
+    /UPDATE_DOWNLOAD_FAILED/
+  );
+
+  // 3. Oversize stream must abort immediately without reading further chunks
+  let cancelled = false;
+  let pulls = 0;
+  await assert.rejects(
+    () =>
+      applyPluginUpdate({
+        pluginRoot: pluginDir,
+        targetTag: 'v0.7.3',
+        maxArchiveBytes: 64,
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          body: new ReadableStream({
+            pull(controller) {
+              pulls += 1;
+              controller.enqueue(Buffer.alloc(40, 0x41));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        }),
+      }),
+    /UPDATE_ARCHIVE_INVALID/
+  );
+  assert.equal(cancelled, true);
+  assert.ok(pulls <= 3, `expected stream to abort early, got ${pulls} pulls`);
+});
+
+test('applyPluginUpdate refuses to overwrite existing symlink destination inside pluginRoot', async (t) => {
+  if (process.platform === 'win32') return;
+  const work = makeTempDir(t, 'agy-plugin-symlink-dst-');
+  const pluginDir = join(work, 'plugin');
+  const outsideFile = join(work, 'outside.txt');
+  mkdirSync(join(pluginDir, 'scripts'), { recursive: true });
+  writeFileSync(outsideFile, 'do-not-touch');
+  writeFileSync(
+    join(pluginDir, 'plugin.json'),
+    JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.2' })
+  );
+  symlinkSync(outsideFile, join(pluginDir, 'scripts', 'quota-hook.mjs'));
+
+  const tarGz = buildTarGz([
+    { name: 'repo-0.7.3/', typeflag: '5' },
+    {
+      name: 'repo-0.7.3/plugin.json',
+      typeflag: '0',
+      content: JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.3' }),
+    },
+    { name: 'repo-0.7.3/scripts/quota-hook.mjs', typeflag: '0', content: 'overwrite attempt' },
+  ]);
+
+  await assert.rejects(
+    () =>
+      applyPluginUpdate({
+        pluginRoot: pluginDir,
+        targetTag: 'v0.7.3',
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(tarGz);
+              controller.close();
+            },
+          }),
+        }),
+      }),
+    /UPDATE_ARCHIVE_UNSAFE_SYMLINK/
+  );
+  // plugin.json must remain untouched (written last) and outside file must not be modified
+  assert.equal(readFileSync(outsideFile, 'utf8'), 'do-not-touch');
+  assert.equal(JSON.parse(readFileSync(join(pluginDir, 'plugin.json'), 'utf8')).version, '0.7.2');
+});
+
+test('main.mjs sanitizes /api/update/* errors, caches running pluginVersion, and sets relaunchPauseMs=0 for restart', async (t) => {
+  const { root, env, paths } = makeSandboxPaths(t);
+  const pluginDir = join(root, 'plugin');
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(
+    join(pluginDir, 'plugin.json'),
+    JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.2' })
+  );
+
+  let spawnedJobPath = '';
+  const srv = await createApp({
+    sidecarSdk: createFakeSidecarSdk(),
+    uiToken: 'test-token',
+    env,
+    pathOverrides: { dataDir: paths.dataDir, useKeyring: false },
+    pluginRoot: pluginDir,
+    watchTriggers: false,
+    getUserStatus: async () => ({ lsConnected: false, email: '', tierName: '' }),
+    detectActiveWork: async () => ({ busy: false, count: 0, items: [] }),
+    spawnWorker: async (jobPath) => {
+      spawnedJobPath = jobPath;
+    },
+    checkUpdateFn: async () => {
+      throw new Error('EACCES: /secret/internal/path permission denied');
+    },
+    applyUpdateFn: async (tag) => {
+      if (tag === 'known') throw new Error('UPDATE_DIRTY_WORKTREE');
+      throw new Error('SQLITE_CANTOPEN: internal detail');
+    },
+  });
+  t.after(() => srv.close());
+
+  // 1. /api/update/check must NOT leak raw error message in code or error
+  const checkResp = await srv.app.invoke('POST', '/api/update/check', {});
+  assert.equal(checkResp.status, 500);
+  const checkBody = checkResp.json();
+  assert.equal(checkBody.code, undefined);
+  assert.doesNotMatch(JSON.stringify(checkBody), /secret\/internal\/path/);
+
+  // 2. /api/update/apply sanitizes unknown errors and preserves known ERROR_MESSAGES keys
+  const applyUnknown = await srv.app.invoke('POST', '/api/update/apply', { targetTag: 'unknown' });
+  assert.equal(applyUnknown.status, 500);
+  assert.equal(applyUnknown.json().code, undefined);
+  assert.doesNotMatch(JSON.stringify(applyUnknown.json()), /SQLITE_CANTOPEN/);
+
+  const applyKnown = await srv.app.invoke('POST', '/api/update/apply', { targetTag: 'known' });
+  assert.equal(applyKnown.status, 400);
+  assert.equal(applyKnown.json().code, 'UPDATE_DIRTY_WORKTREE');
+
+  // 3. Cached running pluginVersion stays 0.7.2 even if plugin.json on disk is updated to 0.7.3
+  writeFileSync(
+    join(pluginDir, 'plugin.json'),
+    JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.3' })
+  );
+  const stateResp = await srv.app.invoke('POST', '/api/state', {});
+  assert.equal(stateResp.status, 200);
+  assert.equal(stateResp.json().pluginVersion, '0.7.2');
+
+  // 4. /api/app/restart sets relaunchPauseMs = 0 in the prepared job
+  const restartResp = await srv.app.invoke('POST', '/api/app/restart', {});
+  assert.equal(restartResp.status, 200);
+  assert.ok(spawnedJobPath);
+  const key = getOrCreateKey(paths, env);
+  const job = decryptPayload(JSON.parse(readFileSync(spawnedJobPath, 'utf8')), key);
+  assert.equal(job.mode, 'restart');
+  assert.equal(job.relaunchPauseMs ?? 0, 0);
 });
