@@ -7,7 +7,7 @@
 ![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-339933)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)
 
-适用于 **Google Antigravity 2.0** 的跨平台原生侧栏插件（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），采用**低风险、本地优先架构**：官方原生 Google 登录、AES-256-GCM 本地加密存储、本地配额快照与重置倒计时推算，以及面向 Windows、WSL2、Linux 与 macOS 的安全切号重启。基于 **Node.js >= 18** 开发，**零外部 npm 依赖**、**零远端 API 请求**、**零空闲后台轮询**。
+适用于 **Google Antigravity 2.0** 的跨平台原生侧栏插件（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），采用**低风险、本地优先架构**：官方原生 Google 登录、AES-256-GCM 本地加密存储、本地配额快照与重置倒计时推算，以及面向 Windows、WSL2、Linux 与 macOS 的安全切号重启。基于 **Node.js >= 18** 开发，**零外部 npm 依赖**、**零远端 Google API 请求**、**零空闲后台轮询**。
 
 > [!IMPORTANT]
 > **旧版升级提醒（`v0.2.x / v0.3.x` → `v0.4.0`）**：`v0.4.0` 已切换为本地优先的低风险架构（移除远端接口直连、二进制提取与 60 秒后台轮询）。如果你此前安装过旧版本，建议尽快在插件目录执行 `git pull` 并重启 Antigravity。
@@ -51,11 +51,11 @@
   - **切号前活跃任务护栏**：自动检测运行中的对话、后台任务、活跃终端与用户子进程，有任务运行时暂停并给出「重新检查并切换」「取消」与记入审计日志（`FORCE_SWITCH_REQUESTED`）的「仍要强制切换」。
 - **事件驱动低额度提醒、MCP 工具与「Agent 自主切号」硬权限门禁**：
   - **随对话周期触发**：`PostInvocation` Hook（`hooks.json` → `scripts/quota-hook.mjs`）写入节流触发文件，Sidecar 通过 `fs.watch` 监听并异步更新本地 `quota-alert.json`，空闲挂机严格零请求。`PreInvocation` Hook 毫秒级读取本地快照，按会话动态浮动阈值（`dynamicThresholdEnabled`，默认开启）分级去重注入提醒（**`soft`** 软性收尾提醒 → **`hard`** 硬下限提醒）。
-  - **内置零依赖 stdio MCP 服务（`0.7.2`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
+  - **内置零依赖 stdio MCP 服务（`0.7.3`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
   - **「Agent 自主切号」硬权限开关（默认关闭）**：
     - **关闭时**：Agent 仅具备**只读权限**（查询状态、额度与提醒）；MCP 服务层对 `switch_account` 执行 fail-closed 硬拒绝并返回 `AGENT_SWITCH_DISABLED`，同时「**切号后自动续跑**」自动关闭并在界面中置灰禁用。
-    - **开启时**：授权 Agent 在低额度硬下限或用户指令下自主切号（仍受活跃任务护栏约束），「**切号后自动续跑**」也可独立开关，在桌面端应用重启就绪后自动唤醒当前会话继续任务。
-  - **宿主风格原生界面与「高级设置」面板**：对齐 Antigravity 桌面端设计语言（白底细边框药丸按钮、平滑滑动开关、离线内置 **Google Sans** 字体、原生悬浮「查看用量」卡片、零位移原生 `<dialog>` 确认窗与原生 Popover `ⓘ` 风险气泡），配备独立 `25 次/分` 设置冷却保护、可选「**跳过重复条款弹窗**」（`skipOnboardingPrompt`，默认关闭）及底部「**触发阈值**」（`10%–50%`）。
+    - **开启时**：授权 Agent 在低额度硬下限或用户指令下自主切号（仍受活跃任务护栏约束），「**切号后自动续跑**」也可独立开关，在桌面端应用重启就绪后自动唤醒当前会话继续任务（发消息前自动探测会话状态，若 Antigravity 原生重启续跑已接管则跳过补发，避免双触发）。
+  - **宿主风格原生界面、「高级设置」与纯手动版本更新**：对齐 Antigravity 桌面端设计语言（扁平细分割线账号列表与行内 Gemini 余量摘要、白底细边框药丸按钮、平滑滑动开关、离线内置 **Google Sans** 字体、原生悬浮「查看用量」卡片、零位移原生 `<dialog>` 确认窗与原生 Popover `ⓘ` 风险气泡），配备独立 `25 次/分` 设置冷却保护、可选「**跳过重复条款弹窗**」（`skipOnboardingPrompt`，默认关闭）、「**触发阈值**」（`10%–50%`），以及底部纯手动「**版本更新**」行（默认零后台联网，同时兼容 `.git` 快进与纯 Node 校验的 `.tar.gz` 原子覆盖，更新后提供不改凭证的受保护重启入口）。
 
 ## 使用边界与已知说明
 
@@ -156,8 +156,8 @@
 
 ## 仓库结构
 
-- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.7.2`）
-- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.7.2`）
+- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.7.3`）
+- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.7.3`）
 - `hooks.json` / `scripts/quota-hook.mjs` — 轻量事件驱动 `PreInvocation` / `PostInvocation` Hook
 - `skills/switch-account/SKILL.md` — 面向 Agent 的 `/switch-account` 技能工作流
 - `sidecars/switcher/main.mjs` — Sidecar HTTP 服务、`fs.watch` 触发刷新、安全门禁与限流
@@ -168,15 +168,16 @@
 - `sidecars/switcher/token-store.mjs` — 跨平台凭据读写层（macOS Keychain、Linux Secret Service、Windows 按需读取与 `cmdkey.exe` 交接、WSL2 文件存储）
 - `sidecars/switcher/platform.mjs` — 运行时检测、路径转换、桌面端重启与可选引导同步
 - `sidecars/switcher/active-work.mjs` — 切号前回环 RPC 与用户子进程检测护栏
-- `sidecars/switcher/switcher-worker.mjs` — 脱离进程树的独立切号、原生登录与桌面端重启执行器
+- `sidecars/switcher/switcher-worker.mjs` — 脱离进程树的独立切号、原生登录与桌面端重启执行器（含原生重启续跑防重检测）
+- `sidecars/switcher/updater.mjs` — 纯手动 GitHub Release 检查与更新模块（支持 Git 快进与纯 Node USTAR/PAX 归档校验、白名单重定向及原子写入）
 - `sidecars/switcher/public/` — 侧栏 Web UI（`index.html`、`app.js`、`styles.css` 及离线 `fonts/GoogleSans-Latin.woff2`，`OFL-1.1`）
-- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `89` 项，覆盖 `switcher.test.mjs` 与 `mcp-and-hook.test.mjs`）
+- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `102` 项，覆盖 `switcher.test.mjs`、`mcp-and-hook.test.mjs` 与 `updater-and-resume.test.mjs`）
 - `CHANGELOG.md` / `CHANGELOG.zh-CN.md` — 中英文双语更新日志
 
 ## 运行测试
 
 ```bash
-node --test sidecars/switcher/test/switcher.test.mjs sidecars/switcher/test/mcp-and-hook.test.mjs
+node --test sidecars/switcher/test/switcher.test.mjs sidecars/switcher/test/mcp-and-hook.test.mjs sidecars/switcher/test/updater-and-resume.test.mjs
 ```
 
 ```bash

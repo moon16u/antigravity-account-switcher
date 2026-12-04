@@ -6,6 +6,29 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] - 2026-12-04
+
+### Security
+
+- **Quota-hook prompt-injection hardening & unified `conversationId` validation** (inspired by security hardening in [@ARC4991](https://github.com/ARC4991)'s [fork](https://github.com/ARC4991/antigravity-account-switcher)):
+  - Removed untrusted free-text fields (`label`, `maskedEmail`, `id`, `tierName`, `activeMaskedEmail`) from `PreInvocation` system alerts while preserving bounded numeric backup quota hints (`weekly` / `5h` remaining and local snapshot / estimated reset note).
+  - Hardened `scripts/quota-hook.mjs` with null-prototype conversation state maps (`Object.create(null)`), strict numeric range clamping (`0–100%` for quotas, `1–65%` for thresholds), and `JSON.stringify`-escaped `conversationId` interpolation with fail-safe manual-switch fallback when the ID is missing or invalid.
+  - Unified `isValidConversationId()` across `vault.mjs`, `mcp-server.mjs`, `switcher-worker.mjs`, and `quota-hook.mjs` (`/^[A-Za-z0-9_.:-]{4,128}$/`, rejecting `..` traversal and `Object.prototype` keys).
+
+### Added
+
+- **Strictly manual GitHub Release updater & credential-preserving restart** (`sidecars/switcher/updater.mjs`, `main.mjs`, `vault.mjs`, `switcher-worker.mjs`, `public/`):
+  - Adds a compact **`Plugin Update`** row at the bottom of **Advanced Settings** (`Check for Updates` → `Update Now` → `Restart App`), with **zero background network requests** — outbound HTTPS runs only on explicit user click.
+  - Checks `HEAD /releases/latest` (`redirect: 'manual'`) to avoid GitHub REST API rate limits; caches the running `pluginVersion` at Sidecar startup so the displayed current version stays accurate until restart.
+  - Supports both clean `.git` installs (`git status --porcelain` guard + `git fetch --tags` + fast-forward merge / detached tag checkout) and archive installs using a **zero-dependency pure-Node `gunzipSync` + USTAR/PAX tar parser** (rejects symlinks/hardlinks before touching disk, enforces `https:` allowlisted redirects to `github.com` / `codeload.github.com`, aborts oversize streams incrementally, verifies `plugin.json` name/version, and atomically replaces files with `plugin.json` written last).
+  - Adds `mode: 'restart'` (`POST /api/app/restart`) with `relaunchPauseMs: 0`, reusing the confirmation modal and `ACTIVE_WORK_RUNNING` guard without modifying active credentials.
+- **Auto-resume deduplication for Antigravity 2.38.0+ native restart-resume**: before sending the wakeup message via `agentapi send-message`, `resumeConversationAfterRelaunch` probes `GetAllCascadeTrajectories` on the newly discovered hub and skips duplicate wakeups (`AUTO_RESUME_SKIPPED_ALREADY_RUNNING`) if the conversation is already `RUNNING` or `BUSY` (failing open if the probe errors).
+
+### Changed & Tests
+
+- **Refreshed bilingual README screenshots**: regenerated all 6 English & Chinese screenshots to reflect the flat hairline account list, inline Gemini quota badges, deduplicated `Switch by Quota` modal, and the new `Plugin Update` row in Advanced Settings.
+- **Expanded isolated test suite & CI**: added `sidecars/switcher/test/updater-and-resume.test.mjs` and updated `.github/workflows/ci.yml` to run all **102 tests** across Ubuntu, Windows, and macOS (Node 20 & Node 24, including `--use-env-proxy`).
+
 ## [0.7.2] - 2026-11-30
 
 ### Changed
@@ -150,6 +173,7 @@ Initial open-source release.
 
 - Fixed macOS `runInBackground` default test assertion and canonical positive DER certificate serial generation in CI (`a9e3bd3`).
 
+[0.7.3]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.3
 [0.7.2]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.2
 [0.7.1]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.1
 [0.7.0]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.0

@@ -6,6 +6,29 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.7.3] - 2026-12-04
+
+### 安全加固
+
+- **额度预警提示词防注入加固与统一 `conversationId` 校验**（借鉴自 [@ARC4991](https://github.com/ARC4991) 的 [fork](https://github.com/ARC4991/antigravity-account-switcher) 安全加固实践）：
+  - `PreInvocation` 系统提醒不再拼入账号标签、脱敏邮箱、账号 ID 或套餐名等不可信自由文本，同时保留经数值边界裁剪的备用号纯数字余量（周 / 5 小时余量及本地快照/预计重置说明）。
+  - `scripts/quota-hook.mjs` 的会话去重状态表改用零原型对象（`Object.create(null)`），百分比与阈值做严格范围收敛（额度 `0–100%`、阈值 `1–65%`），`conversationId` 经 `JSON.stringify` 安全转义；会话标识缺失或非法时自动降级为提醒用户手动切换。
+  - 在 `vault.mjs`、`mcp-server.mjs`、`switcher-worker.mjs` 与 `quota-hook.mjs` 中统一 `isValidConversationId()`（匹配 `/^[A-Za-z0-9_.:-]{4,128}$/`，拦截 `..` 路径穿越与 `Object.prototype` 属性名）。
+
+### 新增
+
+- **纯手动 GitHub Release 更新器与不改凭证的安全重启**（`sidecars/switcher/updater.mjs`、`main.mjs`、`vault.mjs`、`switcher-worker.mjs`、`public/`）：
+  - 在「高级设置」底部新增紧凑的「**版本更新**」单行（`检查更新` → `立即更新` → `重启应用`），**默认零后台联网**，仅在用户主动点击时访问官方 GitHub Release。
+  - 通过 `HEAD /releases/latest`（`redirect: 'manual'`）解析最新标签，避开 GitHub API 速率限制；Sidecar 启动时缓存运行态 `pluginVersion`，更新完未重启前仍准确显示当前运行版本。
+  - 同时兼容 `.git` 安装（校验工作区干净后执行 `git fetch --tags` 与快进合并 / detached tag 检出）与压缩包安装（内置零依赖纯 Node `gunzipSync` + USTAR/PAX 解析器，落盘前拦截符号链接/硬链接、重定向严格白名单限定 `github.com` / `codeload.github.com`、流式增量限制下载体积、校验 `plugin.json` 名称与版本并原子替换文件且最后写入 `plugin.json`）。
+  - 新增 `mode: 'restart'`（`POST /api/app/restart`），跳过切号自然停顿（`relaunchPauseMs: 0`），复用现有确认弹窗与 `ACTIVE_WORK_RUNNING` 活跃任务护栏，全程不改动当前登录凭证。
+- **兼容 Antigravity 2.38.0+ 原生重启续跑的双触发去重**：`resumeConversationAfterRelaunch` 在调用 `agentapi send-message` 前，先向已就绪的新 Hub 查询一次 `GetAllCascadeTrajectories`；若目标会话已处于 `RUNNING` 或 `BUSY` 状态，则记录 `AUTO_RESUME_SKIPPED_ALREADY_RUNNING` 并跳过补发（探测失败时 fail-open 照常补发）。
+
+### 优化与测试
+
+- **刷新中英文 README 截图**：重拍全部 6 张中英文高清截图，同步展示扁平分割线账号列表、行内 Gemini 余量摘要、去重纯额度确认窗以及高级设置底部的「版本更新」行。
+- **扩充全隔离测试与 CI 覆盖**：新增 `sidecars/switcher/test/updater-and-resume.test.mjs`，更新 `.github/workflows/ci.yml` 在 Ubuntu / Windows / macOS（Node 20 与 Node 24，含 `--use-env-proxy`）全量运行全部 **102 项测试**。
+
 ## [0.7.2] - 2026-11-30
 
 ### 优化
@@ -150,6 +173,7 @@
 
 - 修复 macOS 下 `runInBackground` 默认值测试断言，并修正 CI 中 DER 证书序列号的正数规范编码（`a9e3bd3`）。
 
+[0.7.3]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.3
 [0.7.2]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.2
 [0.7.1]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.1
 [0.7.0]: https://github.com/moon16u/antigravity-account-switcher/releases/tag/v0.7.0
