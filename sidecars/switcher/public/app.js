@@ -1409,12 +1409,12 @@
         } else {
           u.status = 'updated';
           u.updatedVersion = res?.updatedVersion || u.latestVersion;
-          showNotice(t('updateDoneRestart', { version: u.updatedVersion }), 'success', 0);
+          showNotice(t('updateDoneRestart', { version: u.updatedVersion }), 'ok', { autoHideMs: 5000 });
         }
       } catch (err) {
         u.status = 'error';
         u.error = t('updateApplyFailed');
-        showNotice(err.message || t('updateApplyFailed'), 'error');
+        showNotice(err.message || t('updateApplyFailed'), 'err');
       } finally {
         render();
       }
@@ -1438,7 +1438,7 @@
     } catch (err) {
       u.status = 'error';
       u.error = t('updateCheckFailed');
-      showNotice(err.message || t('updateCheckFailed'), 'error');
+      showNotice(err.message || t('updateCheckFailed'), 'err');
     } finally {
       render();
     }
