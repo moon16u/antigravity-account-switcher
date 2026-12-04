@@ -15,7 +15,6 @@ import {
 import { createQuotaService } from '../sidecars/switcher/quota-snapshots.mjs';
 import {
   appendSwitchLog,
-  CONVERSATION_ID_RE,
   isValidConversationId,
   listPublicAccounts,
   maskEmail,

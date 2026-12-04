@@ -29,7 +29,6 @@ import {
   appendSwitchLog,
   assertInsideDir,
   assertNotSymlink,
-  CONVERSATION_ID_RE,
   isValidConversationId,
   decryptPayload,
   getOrCreateKey,
