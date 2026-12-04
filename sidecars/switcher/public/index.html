@@ -152,6 +152,21 @@
                   <option value="50">50%</option>
                 </select>
               </div>
+
+              <div class="guard-row guard-row-update">
+                <div class="guard-row-label">
+                  <span id="guard-update-label">版本更新</span>
+                  <span id="guard-update-version" class="guard-version-tag"></span>
+                  <span class="info-tip">
+                    <button type="button" class="info-tip-btn" aria-label="设置说明" aria-describedby="guard-update-tip" interestfor="guard-update-tip" popovertarget="guard-update-tip"></button>
+                    <span id="guard-update-tip" class="info-tip-popover" role="tooltip" popover="hint">仅在你手动点击时检查 GitHub 最新 Release；更新完成后需重启 Antigravity 生效，不会影响已保存账号数据。</span>
+                  </span>
+                </div>
+                <div class="guard-update-controls">
+                  <span id="guard-update-status" class="guard-update-status" aria-live="polite"></span>
+                  <button type="button" id="guard-update-btn" class="btn btn-pill btn-sm">检查更新</button>
+                </div>
+              </div>
             </div>
           </div>
         </details>
