@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { callLsRpc, detectActiveWork } from './active-work.mjs';
 import { createQuotaService, deleteQuotaSnapshot, normalizeQuotaSummary } from './quota-snapshots.mjs';
 import { resolveWindowsDirs, spawnDetachedWorker } from './platform.mjs';
+import { applyPluginUpdate, checkForPluginUpdate, getCurrentPluginVersion } from './updater.mjs';
 import {
   computeNaturalPauseMs,
   computeSessionThresholds,
@@ -37,6 +38,7 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, 'public');
 const WORKER_SCRIPT = join(__dirname, 'switcher-worker.mjs');
+const PLUGIN_ROOT = join(__dirname, '..', '..');
 
 // TODO(security): X-Frame-Options: DENY and frame-ancestors 'self' are intentionally omitted because Antigravity 2.0 hosts the sidecar web UI inside a cross-origin plugin:// auxiliary pane iframe; CSP restricts scripts, styles, objects, forms, and base-uri strictly.
 export const SECURITY_HEADERS = Object.freeze({
@@ -62,6 +64,18 @@ const ERROR_MESSAGES = Object.freeze({
   INVALID_ENCRYPTED_ENVELOPE: '密钥库格式校验失败，请检查数据目录完整性。',
   CORRUPT_VAULT: '密钥库已损坏或无法解密。',
   INVALID_KEY_FILE: '密钥文件损坏，无法解锁账号库。',
+  UPDATE_CHECK_NETWORK_ERROR: '连接 GitHub 检查更新失败，请检查网络或代理设置后重试。',
+  UPDATE_NO_RELEASE_FOUND: '仓库尚未发布正式 Release 版本。',
+  UPDATE_RELEASE_PARSE_ERROR: '无法解析 GitHub 最新版本信息，请稍后重试。',
+  UPDATE_DIR_NOT_WRITABLE: '当前插件目录没有写入权限，无法直接更新。',
+  UPDATE_DIRTY_WORKTREE: '检测到插件目录存在未提交的本地修改，已中止更新以避免覆盖。',
+  UPDATE_GIT_FF_FAILED: '当前 Git 分支无法快进合并到最新 Release，请手动更新。',
+  UPDATE_DOWNLOAD_FAILED: '下载最新版本压缩包失败，请检查网络后重试。',
+  UPDATE_ARCHIVE_INVALID: '下载的更新包格式无效或超出大小限制。',
+  UPDATE_ARCHIVE_UNSAFE_PATH: '更新包包含不安全路径，已拒绝解压。',
+  UPDATE_ARCHIVE_UNSAFE_SYMLINK: '更新包包含符号链接，已拒绝应用。',
+  UPDATE_MANIFEST_MISMATCH: '更新包清单校验不匹配，已中止更新。',
+  UPDATE_INVALID_TAG: '目标版本标签格式无效。',
 });
 
 async function loadSidecarSdk() {
@@ -156,6 +170,11 @@ export async function createApp(options = {}) {
   const readLimit = createRateLimiter(options.readLimit ?? 60, 60_000);
   const writeLimit = createRateLimiter(options.writeLimit ?? 10, 60_000);
   const settingsLimit = createRateLimiter(options.settingsLimit ?? 25, 60_000);
+  const updateLimit = createRateLimiter(options.updateLimit ?? 10, 60_000);
+  const pluginRoot = options.pluginRoot || PLUGIN_ROOT;
+  const checkUpdateFn = options.checkUpdateFn || (() => checkForPluginUpdate({ pluginRoot }));
+  const applyUpdateFn = options.applyUpdateFn || ((targetTag) => applyPluginUpdate({ pluginRoot, targetTag }));
+  let updateInProgress = false;
   const usageLimit = createRateLimiter(options.usageLimit ?? options.remoteLimit ?? 30, 60_000);
   const switchLockMs = options.switchLockMs ?? 15_000;
   const minTriggerIntervalMs = options.triggerMinIntervalMs ?? 90_000;
@@ -235,6 +254,13 @@ export async function createApp(options = {}) {
       vaultKeySource: getVaultKeySource(paths, env),
       logs: readRecentLogs(paths, 30),
       settings: loadGuardSettings(paths),
+      pluginVersion: (() => {
+        try {
+          return getCurrentPluginVersion(pluginRoot);
+        } catch {
+          return '';
+        }
+      })(),
       quotaAlert: readQuotaAlertSnapshot(paths),
       switching: switchInProgress,
     };
@@ -594,7 +620,9 @@ export async function createApp(options = {}) {
         message:
           mode === 'switch'
             ? `正在关闭桌面应用并切换到 ${job.targetMaskedEmail}，\n窗口将在数秒后自动重开…`
-            : '已备份当前账号，正在重启以进入官方 Google 登录…',
+            : mode === 'restart'
+              ? '正在重启 Antigravity 以应用插件更新，\n窗口将在数秒后自动重开…'
+              : '已备份当前账号，正在重启以进入官方 Google 登录…',
       });
     } catch (err) {
       switchInProgress = false;
@@ -605,6 +633,54 @@ export async function createApp(options = {}) {
 
   app.api('/api/accounts/switch', (data) => triggerSwitch('switch', data?.id, { force: Boolean(data?.force) }), 'POST');
   app.api('/api/accounts/new-login', (data) => triggerSwitch('new-login', '', { force: Boolean(data?.force) }), 'POST');
+  app.api('/api/app/restart', (data) => triggerSwitch('restart', '', { force: Boolean(data?.force) }), 'POST');
+
+  app.api(
+    '/api/update/check',
+    async () => {
+      const blocked = requireSecurityGate(updateLimit);
+      if (blocked) return blocked;
+      try {
+        const result = await checkUpdateFn();
+        return jsonResponse(result);
+      } catch (err) {
+        const mapped = mapError(err);
+        return jsonResponse({ error: mapped.error, code: err?.message || 'UPDATE_CHECK_FAILED' }, mapped.status);
+      }
+    },
+    'POST'
+  );
+
+  app.api(
+    '/api/update/apply',
+    async (data) => {
+      const blocked = requireSecurityGate(writeLimit);
+      if (blocked) return blocked;
+      if (updateInProgress) {
+        return jsonResponse({ error: '正在更新插件，请稍候…' }, 409);
+      }
+      updateInProgress = true;
+      try {
+        const targetTag = typeof data?.targetTag === 'string' ? data.targetTag.trim() : '';
+        const result = await applyUpdateFn(targetTag);
+        try {
+          appendSwitchLog(
+            paths,
+            `PLUGIN_UPDATED from=${result.previousVersion || '-'} to=${result.updatedVersion || '-'} method=${result.installMethod || '-'}`
+          );
+        } catch {
+          // Ignore log write failure after update.
+        }
+        return jsonResponse(result);
+      } catch (err) {
+        const mapped = mapError(err);
+        return jsonResponse({ error: mapped.error, code: err?.message || 'UPDATE_APPLY_FAILED' }, mapped.status);
+      } finally {
+        updateInProgress = false;
+      }
+    },
+    'POST'
+  );
 
   app.api(
     '/api/settings/update',

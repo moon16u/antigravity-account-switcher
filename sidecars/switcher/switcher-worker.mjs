@@ -30,6 +30,7 @@ import {
   assertInsideDir,
   assertNotSymlink,
   CONVERSATION_ID_RE,
+  isValidConversationId,
   decryptPayload,
   getOrCreateKey,
   maskEmail,
@@ -568,7 +569,7 @@ export async function waitForConversationIdleBeforeStop(
   { rpcFn = callLsRpc, delayFn = delay, pollIntervalMs = 400 } = {}
 ) {
   const cid = typeof waitCfg?.conversationId === 'string' ? waitCfg.conversationId.trim() : '';
-  if (!CONVERSATION_ID_RE.test(cid)) {
+  if (!isValidConversationId(cid)) {
     return { settled: false, reason: 'INVALID_CONVERSATION_ID', waitedMs: 0 };
   }
 
@@ -639,13 +640,14 @@ export async function resumeConversationAfterRelaunch(
     pollIntervalMs = 1000,
     postHubReadyDelayMs = 3000,
     discoverFn = discoverLiveHub,
+    rpcFn = callLsRpc,
     execFn = execFileSync,
     delayFn = delay,
     cmdInfo = null,
   } = {}
 ) {
   const cid = typeof resume?.conversationId === 'string' ? resume.conversationId.trim() : '';
-  if (!CONVERSATION_ID_RE.test(cid)) {
+  if (!isValidConversationId(cid)) {
     return { ok: false, reason: 'INVALID_CONVERSATION_ID' };
   }
 
@@ -686,6 +688,20 @@ export async function resumeConversationAfterRelaunch(
     ANTIGRAVITY_LS_ADDRESS: liveHub.lsAddress,
     ANTIGRAVITY_CSRF_TOKEN: liveHub.csrfToken,
   };
+  try {
+    const trajectories = await rpcFn(sendEnv, 'GetAllCascadeTrajectories', { timeoutMs: 2000 });
+    const summaries = trajectories?.trajectorySummaries;
+    const entry =
+      summaries && typeof summaries === 'object' && Object.hasOwn(summaries, cid) ? summaries[cid] : null;
+    const status = typeof entry?.status === 'string' ? entry.status : '';
+    if (status === 'CASCADE_RUN_STATUS_RUNNING' || status === 'CASCADE_RUN_STATUS_BUSY') {
+      appendSwitchLog(paths, `AUTO_RESUME_SKIPPED_ALREADY_RUNNING cid=${cid} status=${status} pid=${liveHub.pid || 0}`);
+      return { ok: true, skipped: true, reason: 'ALREADY_RUNNING', pid: liveHub.pid || 0 };
+    }
+  } catch {
+    // Fail-open: do not block auto-resume if the trajectory probe fails or times out.
+  }
+
   const msg =
     typeof resume?.message === 'string' && resume.message.trim()
       ? resume.message.trim().slice(0, 500)
@@ -742,7 +758,7 @@ export async function runWorker(jobArg, env = process.env, dataDirArg = '', keyS
     }
   }
 
-  if (!job || (job.mode !== 'switch' && job.mode !== 'new-login')) {
+  if (!job || (job.mode !== 'switch' && job.mode !== 'new-login' && job.mode !== 'restart')) {
     throw new Error('INVALID_JOB_PAYLOAD');
   }
 
@@ -820,7 +836,7 @@ export async function runWorker(jobArg, env = process.env, dataDirArg = '', keyS
           `ONBOARDING_SYNC updated=${onboardingSync.updated ? 1 : 0} reason=${onboardingSync.reason}`
         );
       }
-    } else {
+    } else if (job.mode === 'new-login') {
       const removed = removeActiveTokenRaw(paths, effectiveEnv);
       appendSwitchLog(
         paths,
