@@ -17,6 +17,7 @@ const MAX_JSON_BYTES = 64 * 1024;
 const SNAPSHOT_STALE_MS = 15 * 60 * 1000;
 const DEFAULT_TRIGGER_MIN_INTERVAL_MS = 60_000;
 const MAX_STATE_CONVERSATIONS = 50;
+const CONVERSATION_ID_RE = /^[A-Za-z0-9_.:-]{4,128}$/;
 const EMPTY_RESPONSE = Object.freeze({ injectSteps: [] });
 const POST_INVOCATION_RESPONSE = Object.freeze({});
 
@@ -130,9 +131,29 @@ function normalizeAlertLevel(snapshot) {
   return snapshot?.triggered ? 'hard' : 'ok';
 }
 
-function firstFiniteNumber(values) {
+function isValidConversationId(value) {
+  return (
+    typeof value === 'string' &&
+    CONVERSATION_ID_RE.test(value) &&
+    !value.includes('..') &&
+    !Object.hasOwn(Object.prototype, value)
+  );
+}
+
+function normalizeConversationId(value) {
+  const candidate = typeof value === 'string' ? value.trim() : '';
+  return isValidConversationId(candidate) ? candidate : '';
+}
+
+function boundedPercent(value, min = 0, max = 100) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.round(Math.min(max, Math.max(min, value)) * 10) / 10;
+}
+
+function firstBoundedPercent(values, min = 1, max = 65) {
   for (const value of values) {
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    const percent = boundedPercent(value, min, max);
+    if (percent !== null) return percent;
   }
   return null;
 }
@@ -140,18 +161,20 @@ function firstFiniteNumber(values) {
 function formatRemainingParts(snapshot) {
   const parts = [];
   const buckets = Array.isArray(snapshot.triggeredBuckets) ? snapshot.triggeredBuckets : [];
-  if (buckets.includes('gemini-weekly') && typeof snapshot.weeklyPercent === 'number') {
-    parts.push(`周额度剩余 ${snapshot.weeklyPercent}%`);
+  const weeklyPercent = boundedPercent(snapshot.weeklyPercent);
+  const fiveHourPercent = boundedPercent(snapshot.fiveHourPercent);
+  if (buckets.includes('gemini-weekly') && weeklyPercent !== null) {
+    parts.push(`周额度剩余 ${weeklyPercent}%`);
   }
-  if (buckets.includes('gemini-5h') && typeof snapshot.fiveHourPercent === 'number') {
-    parts.push(`5小时额度剩余 ${snapshot.fiveHourPercent}%`);
+  if (buckets.includes('gemini-5h') && fiveHourPercent !== null) {
+    parts.push(`5小时额度剩余 ${fiveHourPercent}%`);
   }
   if (parts.length === 0) {
-    if (typeof snapshot.weeklyPercent === 'number') {
-      parts.push(`周额度剩余 ${snapshot.weeklyPercent}%`);
+    if (weeklyPercent !== null) {
+      parts.push(`周额度剩余 ${weeklyPercent}%`);
     }
-    if (typeof snapshot.fiveHourPercent === 'number') {
-      parts.push(`5小时额度剩余 ${snapshot.fiveHourPercent}%`);
+    if (fiveHourPercent !== null) {
+      parts.push(`5小时额度剩余 ${fiveHourPercent}%`);
     }
   }
   if (parts.length === 0) {
@@ -160,14 +183,23 @@ function formatRemainingParts(snapshot) {
   return parts;
 }
 
+function hasBestCandidate(snapshot) {
+  return Boolean(
+    snapshot.bestCandidate &&
+      typeof snapshot.bestCandidate === 'object' &&
+      !Array.isArray(snapshot.bestCandidate) &&
+      typeof snapshot.bestCandidate.id === 'string' &&
+      snapshot.bestCandidate.id
+  );
+}
+
 function formatCandidateText(candidate, level) {
-  if (!candidate || typeof candidate !== 'object' || !candidate.id) return '';
-  const candName = candidate.label
-    ? `${candidate.label} / ${candidate.maskedEmail || ''}`.trim()
-    : candidate.maskedEmail || candidate.id;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate) || !candidate.id) return '';
   const quotaParts = [];
-  if (typeof candidate.weeklyPercent === 'number') quotaParts.push(`周 ${candidate.weeklyPercent}%`);
-  if (typeof candidate.fiveHourPercent === 'number') quotaParts.push(`5h ${candidate.fiveHourPercent}%`);
+  const weeklyPercent = boundedPercent(candidate.weeklyPercent);
+  const fiveHourPercent = boundedPercent(candidate.fiveHourPercent);
+  if (weeklyPercent !== null) quotaParts.push(`周 ${weeklyPercent}%`);
+  if (fiveHourPercent !== null) quotaParts.push(`5h ${fiveHourPercent}%`);
 
   const noteParts = [];
   if (candidate.estimatedReset || candidate.estimatedAnyReset) {
@@ -175,42 +207,46 @@ function formatCandidateText(candidate, level) {
   } else if (candidate.source === 'snapshot' || candidate.capturedAt) {
     noteParts.push('基于本地快照');
   }
-  const note = noteParts.length ? `（${noteParts.join('；')}）` : '';
-  const prefix = level === 'soft' ? '；备用候选' : '；可用满血备用号';
-  return `${prefix}: ${candName}${quotaParts.length ? ` (${quotaParts.join(', ')})` : ''} [id=${candidate.id}]${note}`;
+
+  const detailParts = [...quotaParts, ...noteParts];
+  const detail = detailParts.length ? `（${detailParts.join('，')}）` : '';
+  const prefix = level === 'soft' ? '；存在备用候选' : '；存在可用备用账号';
+  return `${prefix}${detail}`;
 }
 
 function formatAlertMessage(snapshot, settings, conversationId, level) {
   const remaining = formatRemainingParts(snapshot);
-  const acctText = snapshot.activeMaskedEmail ? `（当前账号: ${snapshot.activeMaskedEmail}）` : '';
-  const candidateText = formatCandidateText(snapshot.bestCandidate, level);
-  const cidPart = conversationId ? `；当前会话 conversationId="${conversationId}"` : '';
+  const candidate = hasBestCandidate(snapshot) ? snapshot.bestCandidate : null;
+  const candidateText = formatCandidateText(candidate, level);
 
   if (level === 'soft') {
     const softThreshold =
-      firstFiniteNumber([
+      firstBoundedPercent([
         snapshot.softThresholdPercent,
         snapshot.softThreshold,
         snapshot.sessionThresholds?.softThreshold,
         snapshot.thresholdPercent,
         settings.thresholdPercent,
       ]) ?? settings.thresholdPercent;
-    return `[Account Switcher 软性收尾预警] ${remaining.join('、')}${acctText}；软性收尾阈值 ${softThreshold}%${candidateText}${cidPart}。当前账号额度已进入收尾预警区，请优先完成当前最小可验证子步骤并保持工作区干净，避免开启新的大型重构或长链路操作，准备在合适断点切换账号。`;
+    return `[Account Switcher 软性收尾预警] ${remaining.join('、')}；软性收尾阈值 ${softThreshold}%${candidateText}。当前账号额度已进入收尾预警区，请优先完成当前最小可验证子步骤并保持工作区干净，避免开启新的大型重构或长链路操作，准备在合适断点切换账号。`;
   }
 
   const hardFloor =
-    firstFiniteNumber([
+    firstBoundedPercent([
       snapshot.hardFloorPercent,
       snapshot.hardFloor,
       snapshot.sessionThresholds?.hardFloor,
       snapshot.thresholdPercent,
       settings.thresholdPercent,
     ]) ?? settings.thresholdPercent;
-  const actionText = settings.autoSwitchEnabled
-    ? `已开启「Agent 自主切号」${settings.autoResumeEnabled ? '与「切号后自动续跑」' : ''}：请先安全完成当前原子写入/步骤，然后调用 MCP 工具 antigravity-account-switcher_switcher/switch_account（传入 pickBest: true${conversationId ? `, conversationId: "${conversationId}"` : ''}）切换备用号（若返回有其他活跃对话或终端在运行，切勿擅自传 force: true，请先询问用户确认）。`
-    : `当前未开启「Agent 自主切号」（已禁止 Agent 通过 MCP 切号）：请在回复中告知用户上述低额度状态${snapshot.bestCandidate ? '及推荐备用号' : ''}，提醒用户自行在右侧 Account Switcher 面板手动切换账号，或按需在「高级设置」中开启「Agent 自主切号」。`;
+  const actionText =
+    settings.autoSwitchEnabled && conversationId
+      ? `已开启「Agent 自主切号」${settings.autoResumeEnabled ? '与「切号后自动续跑」' : ''}：请先安全完成当前原子写入/步骤，然后调用 MCP 工具 antigravity-account-switcher_switcher/switch_account（传入 pickBest: true, conversationId: ${JSON.stringify(conversationId)}）切换备用号（若返回有其他活跃对话或终端在运行，切勿擅自传 force: true，请先询问用户确认）。`
+      : settings.autoSwitchEnabled
+        ? '当前会话标识无效，无法安全排除当前对话；请告知用户低额度状态并提醒其手动切换账号。'
+        : `当前未开启「Agent 自主切号」（已禁止 Agent 通过 MCP 切号）：请在回复中告知用户上述低额度状态${candidate ? '及可用备用账号余量' : ''}，提醒用户自行在右侧 Account Switcher 面板手动切换账号，或按需在「高级设置」中开启「Agent 自主切号」。`;
 
-  return `[Account Switcher 低额度预警] ${remaining.join('、')}${acctText}；硬性阈值 ${hardFloor}%${candidateText}${cidPart}。${actionText}`;
+  return `[Account Switcher 低额度预警] ${remaining.join('、')}；硬性阈值 ${hardFloor}%${candidateText}。${actionText}`;
 }
 
 function handlePostInvocation(input, env, { nowMs, triggerMinIntervalMs }) {
@@ -233,7 +269,7 @@ function handlePostInvocation(input, env, { nowMs, triggerMinIntervalMs }) {
     return POST_INVOCATION_RESPONSE;
   }
 
-  const cid = typeof input?.conversationId === 'string' ? input.conversationId.trim() : '';
+  const cid = normalizeConversationId(input?.conversationId);
   atomicWriteJson(triggerPath, {
     v: 1,
     event: 'PostInvocation',
@@ -264,12 +300,16 @@ function handlePreInvocation(input, env, { nowMs }) {
     return EMPTY_RESPONSE;
   }
 
-  const cid = typeof input?.conversationId === 'string' ? input.conversationId.trim() : '';
+  const cid = normalizeConversationId(input?.conversationId);
   const state = readSafeJson(hookStatePath);
-  const conversations =
-    state?.v === 1 && state.conversations && typeof state.conversations === 'object' && !Array.isArray(state.conversations)
-      ? { ...state.conversations }
-      : {};
+  const conversations = Object.create(null);
+  if (state?.v === 1 && state.conversations && typeof state.conversations === 'object' && !Array.isArray(state.conversations)) {
+    for (const [key, value] of Object.entries(state.conversations)) {
+      if (isValidConversationId(key) && value && typeof value === 'object' && !Array.isArray(value)) {
+        conversations[key] = value;
+      }
+    }
+  }
 
   const level = normalizeAlertLevel(snapshot);
   if (!snapshot.triggered || level === 'ok') {
