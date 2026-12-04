@@ -151,7 +151,8 @@ Runtime data is isolated from plugin source files under `~/.gemini/antigravity/s
 - **Prompt-Injection Hardening on Auto-Resume**: MCP `switch_account` does not accept arbitrary agent-supplied resume prompts; when **Auto-Resume After Switch** is enabled, the worker always sends a fixed, benign wakeup message to prevent indirect prompt injection from persisting across account switches.
 - **Filesystem & Process Hardening**: Rejects symlinks (`lstatSync`), enforces directory containment (`assertInsideDir`), writes atomically via temp file + `renameSync`, strips prototype-pollution keys, invokes subprocesses via argument arrays only (never `shell: true`), and strips command-line arguments from active-work reports.
 - **Native Windows Credential Handling**: Uses Python `ctypes` `CredReadW` on demand, falling back to plain `pwsh` / `powershell.exe -Command` without `-WindowStyle Hidden` or `-EncodedCommand`, and stops before restart if backup fails.
-- **Zero External Network Surface**: No outbound Google API clients, no OAuth callback server, and no binary extraction — only loopback `language_server` RPC with host CSRF authentication.
+- **Quota Alert Prompt Hardening**: Quota alerts never interpolate account labels, emails, or account IDs into agent system messages (only bounded numeric backup quotas are surfaced); conversation IDs are validated against `/^[A-Za-z0-9_.:-]{4,128}$/` (rejecting `..` and prototype keys) and percentages are range-bounded.
+- **Minimal External Network Surface**: Account, credential, and quota flows remain strictly local (loopback `language_server` RPC with host CSRF authentication, zero background requests); outbound HTTPS is used only when you explicitly click **Check for Updates** / **Update Now** to query or download an official GitHub Release.
 
 ## Repository Structure
 

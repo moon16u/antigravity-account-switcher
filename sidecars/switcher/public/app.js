@@ -19,6 +19,7 @@
     'smart-switch': ['confirmSmartSwitchTitle', 'confirmSmartSwitchSnapshotMsg', 'confirmSwitchBtn'],
     remove: ['confirmRemoveTitle', 'confirmRemoveMsg', 'confirmRemoveBtn'],
     'new-login': ['confirmNewLoginTitle', 'newLoginConfirmMsg', 'newLoginConfirmBtn'],
+    restart: ['confirmRestartTitle', 'confirmRestartMsg', 'confirmRestartBtn'],
   };
 
   const I18N = {
@@ -106,6 +107,21 @@
       guardWatch5hLabel: '监控 Gemini 5 小时额度',
       guardThresholdLabel: '触发阈值',
       guardThresholdTip: '剩余额度不高于此比例时触发提醒；开启动态阈值区间时作为浮动基准。',
+      guardUpdateLabel: '版本更新',
+      guardUpdateTip: '仅在你手动点击时检查 GitHub 最新 Release；更新完成后需重启 Antigravity 生效，不会影响已保存账号数据。',
+      updateCheckBtn: '检查更新',
+      updateCheckingBtn: '检查中…',
+      updateApplyBtn: '立即更新',
+      updateApplyingBtn: '更新中…',
+      updateRestartBtn: '重启应用',
+      updateUpToDate: '已是最新',
+      updateAvailable: '发现新版本 v{version}',
+      updateDoneRestart: '已更新至 v{version}，请重启生效',
+      updateCheckFailed: '检查失败',
+      updateApplyFailed: '更新失败',
+      confirmRestartTitle: '确认重启应用',
+      confirmRestartMsg: '即将关闭并重启 Antigravity 以应用插件更新，不会改动当前登录账号。',
+      confirmRestartBtn: '确认重启',
       guardDynamicThresholdLabel: '动态阈值区间',
       guardDynamicThresholdTip: '低风险：每次会话在基准阈值附近自动浮动，先提示收尾再进入切号，减少固定阈值特征。',
       guardNaturalPauseLabel: '切号自然停顿',
@@ -221,6 +237,21 @@
       guardWatch5hLabel: 'Watch Gemini 5-Hour Quota',
       guardThresholdLabel: 'Alert Threshold',
       guardThresholdTip: 'Triggers alerts when remaining quota is at or below this level, or serves as the base for dynamic thresholds.',
+      guardUpdateLabel: 'Plugin Update',
+      guardUpdateTip: 'Checks the latest GitHub Release only when you click; restart Antigravity after updating to apply changes. Saved accounts are untouched.',
+      updateCheckBtn: 'Check for Updates',
+      updateCheckingBtn: 'Checking…',
+      updateApplyBtn: 'Update Now',
+      updateApplyingBtn: 'Updating…',
+      updateRestartBtn: 'Restart App',
+      updateUpToDate: 'Up to date',
+      updateAvailable: 'v{version} available',
+      updateDoneRestart: 'Updated to v{version} · Restart to apply',
+      updateCheckFailed: 'Check failed',
+      updateApplyFailed: 'Update failed',
+      confirmRestartTitle: 'Restart Antigravity',
+      confirmRestartMsg: 'Antigravity will close and relaunch to apply the plugin update. Your active account will remain signed in.',
+      confirmRestartBtn: 'Restart Now',
       guardDynamicThresholdLabel: 'Dynamic Threshold Range',
       guardDynamicThresholdTip: 'Low risk: Varies soft wrap-up and switch thresholds slightly per session around the base value.',
       guardNaturalPauseLabel: 'Natural Relaunch Pause',
@@ -279,6 +310,13 @@
     usageById: {}, // { [id]: { status, data, source, capturedAt, isStale, estimatedAnyReset, hasSnapshot, error } }
     usageLastFetchAt: {}, // { [id]: number }
     guardPatch: {},
+    update: {
+      status: 'idle', // 'idle' | 'checking' | 'up-to-date' | 'available' | 'updating' | 'updated' | 'error'
+      latestVersion: '',
+      latestTag: '',
+      updatedVersion: '',
+      error: '',
+    },
   };
   let guardSaveQueue = Promise.resolve();
 
@@ -780,6 +818,8 @@
     el('guard-watch-5h-label').textContent = t('guardWatch5hLabel');
     el('guard-threshold-label').textContent = t('guardThresholdLabel');
     el('guard-threshold-tip').textContent = t('guardThresholdTip');
+    el('guard-update-label').textContent = t('guardUpdateLabel');
+    el('guard-update-tip').textContent = t('guardUpdateTip');
     el('guard-dynamic-threshold-label').textContent = t('guardDynamicThresholdLabel');
     el('guard-dynamic-threshold-tip').textContent = t('guardDynamicThresholdTip');
     el('guard-natural-pause-label').textContent = t('guardNaturalPauseLabel');
@@ -877,12 +917,13 @@
     const confirmation = state.confirm || {};
     const { type, id, blockedWork, candidate, selectionSource } = confirmation;
     const isNewLogin = type === 'new-login';
+    const isRestart = type === 'restart';
     const isSmartSwitch = type === 'smart-switch';
     const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
     const account = accounts.find((acc) => acc.id === id);
     const copy = CONFIRM_TEXT[type];
     const isOpen = isConfirmDialogOpen(dialog);
-    if (!copy || (!isNewLogin && !account) || (isSmartSwitch && (!candidate || account.isActive))) {
+    if (!copy || (!isNewLogin && !isRestart && !account) || (isSmartSwitch && (!candidate || account.isActive))) {
       state.confirm = null;
       if (isOpen) {
         if (typeof dialog.close === 'function') dialog.close();
@@ -898,7 +939,7 @@
     cancelBtn.autofocus = true;
     const active = document.activeElement;
     const focusedClass = active && content.contains?.(active) ? active.className : '';
-    const apiPath = isNewLogin ? '/api/accounts/new-login' : '/api/accounts/switch';
+    const apiPath = isRestart ? '/api/app/restart' : isNewLogin ? '/api/accounts/new-login' : '/api/accounts/switch';
     const runSwitch = (force) => executeSwitchAction(apiPath, { id, force }, confirmation);
     if (blockedWork) {
       title.textContent = t('confirmBlockedTitle');
@@ -1295,6 +1336,112 @@
     }
     threshold.value = value;
     threshold.disabled = disabled;
+    renderUpdateRow(state.data);
+  }
+
+  function renderUpdateRow(data) {
+    const versionEl = el('guard-update-version');
+    const statusEl = el('guard-update-status');
+    const btn = el('guard-update-btn');
+    if (!versionEl || !statusEl || !btn) return;
+
+    const currentVersion = data?.pluginVersion || '';
+    versionEl.textContent = currentVersion ? `v${currentVersion}` : '';
+
+    const u = state.update;
+    statusEl.className = 'guard-update-status';
+    btn.className = 'btn btn-pill btn-sm';
+    const disabled = Boolean(data?.switching || state.busy || u.status === 'checking' || u.status === 'updating');
+    btn.disabled = disabled;
+
+    if (u.status === 'checking') {
+      statusEl.textContent = '';
+      btn.textContent = t('updateCheckingBtn');
+    } else if (u.status === 'up-to-date') {
+      statusEl.textContent = t('updateUpToDate');
+      btn.textContent = t('updateCheckBtn');
+    } else if (u.status === 'available') {
+      statusEl.textContent = t('updateAvailable', { version: u.latestVersion });
+      statusEl.classList.add('is-available');
+      btn.textContent = t('updateApplyBtn');
+      btn.className = 'btn btn-primary btn-sm';
+    } else if (u.status === 'updating') {
+      statusEl.textContent = t('updateAvailable', { version: u.latestVersion || '' });
+      statusEl.classList.add('is-available');
+      btn.textContent = t('updateApplyingBtn');
+      btn.className = 'btn btn-primary btn-sm';
+    } else if (u.status === 'updated') {
+      statusEl.textContent = t('updateDoneRestart', { version: u.updatedVersion || u.latestVersion });
+      statusEl.classList.add('is-updated');
+      btn.textContent = t('updateRestartBtn');
+      btn.className = 'btn btn-primary btn-sm';
+    } else if (u.status === 'error') {
+      statusEl.textContent = u.error || t('updateCheckFailed');
+      statusEl.classList.add('is-error');
+      btn.textContent = u.latestTag ? t('updateApplyBtn') : t('updateCheckBtn');
+      if (u.latestTag) btn.className = 'btn btn-primary btn-sm';
+    } else {
+      statusEl.textContent = '';
+      btn.textContent = t('updateCheckBtn');
+    }
+  }
+
+  async function handleUpdateButtonClick() {
+    const u = state.update;
+    if (u.status === 'checking' || u.status === 'updating' || state.busy || state.data?.switching) return;
+
+    if (u.status === 'updated') {
+      state.confirm = { type: 'restart' };
+      render();
+      return;
+    }
+
+    if (u.status === 'available' || (u.status === 'error' && u.latestTag)) {
+      u.status = 'updating';
+      u.error = '';
+      render();
+      try {
+        const res = await apiPost('/api/update/apply', { targetTag: u.latestTag });
+        if (res?.alreadyLatest) {
+          u.status = 'up-to-date';
+          u.latestTag = '';
+          u.latestVersion = '';
+        } else {
+          u.status = 'updated';
+          u.updatedVersion = res?.updatedVersion || u.latestVersion;
+          showNotice(t('updateDoneRestart', { version: u.updatedVersion }), 'ok', { autoHideMs: 5000 });
+        }
+      } catch (err) {
+        u.status = 'error';
+        u.error = t('updateApplyFailed');
+        showNotice(err.message || t('updateApplyFailed'), 'err');
+      } finally {
+        render();
+      }
+      return;
+    }
+
+    u.status = 'checking';
+    u.error = '';
+    u.latestTag = '';
+    u.latestVersion = '';
+    render();
+    try {
+      const res = await apiPost('/api/update/check', {});
+      if (res?.hasUpdate) {
+        u.status = 'available';
+        u.latestVersion = res.latestVersion || '';
+        u.latestTag = res.latestTag || '';
+      } else {
+        u.status = 'up-to-date';
+      }
+    } catch (err) {
+      u.status = 'error';
+      u.error = t('updateCheckFailed');
+      showNotice(err.message || t('updateCheckFailed'), 'err');
+    } finally {
+      render();
+    }
   }
 
   function renderLogs(data) {
@@ -1755,6 +1902,12 @@
     threshold.addEventListener('change', () => {
       void saveGuardSetting('thresholdPercent', Number(threshold.value));
     });
+    const updateBtn = el('guard-update-btn');
+    if (updateBtn) {
+      updateBtn.addEventListener('click', () => {
+        void handleUpdateButtonClick();
+      });
+    }
   }
 
   window.addEventListener('message', (event) => {

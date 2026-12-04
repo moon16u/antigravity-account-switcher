@@ -685,7 +685,16 @@ function formatAutoBackupLabel(date) {
   return `自动备份 (${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())})`;
 }
 
-export const CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+export const CONVERSATION_ID_RE = /^[A-Za-z0-9_.:-]{4,128}$/;
+
+export function isValidConversationId(value) {
+  return (
+    typeof value === 'string' &&
+    CONVERSATION_ID_RE.test(value) &&
+    !value.includes('..') &&
+    !Object.hasOwn(Object.prototype, value)
+  );
+}
 
 function clampMs(value, fallback, min, max) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -711,7 +720,7 @@ export function prepareSwitchJob(
     waitConversationIdle = null,
   } = {}
 ) {
-  if (mode !== 'switch' && mode !== 'new-login') {
+  if (mode !== 'switch' && mode !== 'new-login' && mode !== 'restart') {
     throw new Error('INVALID_SWITCH_MODE');
   }
   if (mode === 'switch' && (typeof accountId !== 'string' || !UUID_RE.test(accountId))) {
@@ -721,55 +730,58 @@ export function prepareSwitchJob(
   ensureSecureDir(paths.dataDir);
   ensureSecureDir(paths.jobsDir);
   const key = getOrCreateKey(paths, env, keyStoreOpts);
-  const vault = loadVault(paths, env, keyStoreOpts);
   const now = new Date();
   const nowIso = now.toISOString();
 
-  // Back up and synchronize the current token before replacing or removing it.
-  const activeRaw = readActiveTokenForSave(paths, env, tokenStoreOpts);
-  if (activeRaw.present && !activeRaw.oversize && activeRaw.raw) {
-    const currentRaw = activeRaw.raw;
-    const backupEnv = encryptPayload({ v: 1, backedUpAt: nowIso, rawText: currentRaw }, key);
-    atomicWriteFile(paths.backupPath, JSON.stringify(backupEnv, null, 2) + '\n', 0o600);
-
-    try {
-      const parsed = parseAndValidateTokenRaw(currentRaw, { fallbackEmail });
-      if (parsed.email) {
-        const existing = vault.accounts.find((a) => a.email === parsed.email);
-        if (existing) {
-          existing.tokenRaw = parsed.rawJson;
-          existing.updatedAt = nowIso;
-        } else {
-          vault.accounts.push({
-            id: randomUUID(),
-            email: parsed.email,
-            label: formatAutoBackupLabel(now),
-            tokenRaw: parsed.rawJson,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-            lastUsedAt: nowIso,
-          });
-        }
-      }
-    } catch {
-      // Encrypted backup already saved above; do not block switch on corrupt active file.
-    }
-  }
-
   let targetEmail = '';
   let tokenRaw = '';
-  if (mode === 'switch') {
-    const target = vault.accounts.find((a) => a.id === accountId);
-    if (!target) {
-      throw new Error('ACCOUNT_NOT_FOUND');
-    }
-    const validatedTarget = parseAndValidateTokenRaw(target.tokenRaw, { fallbackEmail: target.email });
-    target.lastUsedAt = nowIso;
-    targetEmail = target.email;
-    tokenRaw = validatedTarget.rawJson;
-  }
+  if (mode !== 'restart') {
+    const vault = loadVault(paths, env, keyStoreOpts);
 
-  saveVault(paths, vault, env, keyStoreOpts);
+    // Back up and synchronize the current token before replacing or removing it.
+    const activeRaw = readActiveTokenForSave(paths, env, tokenStoreOpts);
+    if (activeRaw.present && !activeRaw.oversize && activeRaw.raw) {
+      const currentRaw = activeRaw.raw;
+      const backupEnv = encryptPayload({ v: 1, backedUpAt: nowIso, rawText: currentRaw }, key);
+      atomicWriteFile(paths.backupPath, JSON.stringify(backupEnv, null, 2) + '\n', 0o600);
+
+      try {
+        const parsed = parseAndValidateTokenRaw(currentRaw, { fallbackEmail });
+        if (parsed.email) {
+          const existing = vault.accounts.find((a) => a.email === parsed.email);
+          if (existing) {
+            existing.tokenRaw = parsed.rawJson;
+            existing.updatedAt = nowIso;
+          } else {
+            vault.accounts.push({
+              id: randomUUID(),
+              email: parsed.email,
+              label: formatAutoBackupLabel(now),
+              tokenRaw: parsed.rawJson,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              lastUsedAt: nowIso,
+            });
+          }
+        }
+      } catch {
+        // Encrypted backup already saved above; do not block switch on corrupt active file.
+      }
+    }
+
+    if (mode === 'switch') {
+      const target = vault.accounts.find((a) => a.id === accountId);
+      if (!target) {
+        throw new Error('ACCOUNT_NOT_FOUND');
+      }
+      const validatedTarget = parseAndValidateTokenRaw(target.tokenRaw, { fallbackEmail: target.email });
+      target.lastUsedAt = nowIso;
+      targetEmail = target.email;
+      tokenRaw = validatedTarget.rawJson;
+    }
+
+    saveVault(paths, vault, env, keyStoreOpts);
+  }
 
   let cleanContext = null;
   if (context && typeof context === 'object' && !Array.isArray(context)) {
@@ -793,7 +805,7 @@ export function prepareSwitchJob(
   let cleanResume = null;
   if (resume && typeof resume === 'object' && !Array.isArray(resume)) {
     const cid = typeof resume.conversationId === 'string' ? resume.conversationId.trim() : '';
-    if (CONVERSATION_ID_RE.test(cid)) {
+    if (isValidConversationId(cid)) {
       const msg =
         typeof resume.message === 'string'
           ? resume.message.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 500)
@@ -812,7 +824,7 @@ export function prepareSwitchJob(
   if (waitConversationIdle && typeof waitConversationIdle === 'object' && !Array.isArray(waitConversationIdle)) {
     const waitCid =
       typeof waitConversationIdle.conversationId === 'string' ? waitConversationIdle.conversationId.trim() : '';
-    if (CONVERSATION_ID_RE.test(waitCid)) {
+    if (isValidConversationId(waitCid)) {
       cleanWaitConversationIdle = {
         conversationId: waitCid,
         minDelayMs: clampMs(waitConversationIdle.minDelayMs, 1500, 0, 15_000),

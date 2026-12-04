@@ -15,7 +15,7 @@ import {
 import { createQuotaService } from '../sidecars/switcher/quota-snapshots.mjs';
 import {
   appendSwitchLog,
-  CONVERSATION_ID_RE,
+  isValidConversationId,
   listPublicAccounts,
   maskEmail,
   normalizeEmail,
@@ -469,7 +469,7 @@ export function createMcpHandlers(options = {}) {
       };
 
       const delayMs = settings.switchDelaySec * 1000;
-      const validCid = CONVERSATION_ID_RE.test(cid) ? cid : '';
+      const validCid = isValidConversationId(cid) ? cid : '';
       const resume =
         settings.autoResumeEnabled && validCid
           ? {

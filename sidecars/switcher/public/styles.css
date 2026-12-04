@@ -1357,6 +1357,38 @@ summary:focus-visible {
   color: var(--sw-fg);
 }
 
+.guard-version-tag {
+  font-size: var(--sw-text-meta);
+  color: var(--sw-fg-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.guard-update-controls {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.guard-update-status {
+  font-size: var(--sw-text-meta);
+  color: var(--sw-fg-muted);
+  white-space: nowrap;
+}
+
+.guard-update-status.is-available {
+  color: var(--sw-primary);
+}
+
+.guard-update-status.is-updated {
+  color: var(--sw-success);
+}
+
+.guard-update-status.is-error {
+  color: var(--sw-error);
+}
+
 @supports (appearance: base-select) {
   .guard-select,
   .guard-select::picker(select) {
