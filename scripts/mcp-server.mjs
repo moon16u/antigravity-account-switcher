@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { callLsRpc, detectActiveWork } from '../sidecars/switcher/active-work.mjs';
+import { createMemoryMonitor, shouldForceFullRestartForMemory } from '../sidecars/switcher/memory-monitor.mjs';
 import { resolveWindowsDirs, spawnDetachedWorker } from '../sidecars/switcher/platform.mjs';
 import {
   computeNaturalPauseMs,
@@ -14,6 +15,7 @@ import {
 } from '../sidecars/switcher/quota-guard.mjs';
 import { createQuotaService } from '../sidecars/switcher/quota-snapshots.mjs';
 import {
+  acquireSwitchLock,
   appendSwitchLog,
   isValidConversationId,
   listPublicAccounts,
@@ -21,22 +23,24 @@ import {
   normalizeEmail,
   prepareSwitchJob,
   readActiveToken,
+  releaseSwitchLock,
   resolvePaths,
   sanitizeActiveState,
+  SWITCH_JOB_LOCK_TTL_MS,
   UUID_RE,
 } from '../sidecars/switcher/vault.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = join(__dirname, '..', 'sidecars', 'switcher', 'switcher-worker.mjs');
 const MAX_RPC_BUFFER_BYTES = 2 * 1024 * 1024;
-const SERVER_VERSION = '0.7.3';
+const SERVER_VERSION = '0.8.0';
 const FIXED_RESUME_MESSAGE = '账号已切换完成，请继续刚才未完成的任务。';
 
 export const MCP_TOOLS = Object.freeze([
   {
     name: 'get_switcher_status',
     description:
-      'Get sanitized active Antigravity account status, saved account count, quota guard settings, and latest low-quota snapshot.',
+      'Get sanitized active Antigravity account status, saved account count, guard settings, current memoryUsage when in-place switching is enabled, and the latest low-quota alert snapshot.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -79,7 +83,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'switch_account',
     description:
-      'Requires Agent Autonomous Switch (autoSwitchEnabled) in Advanced Settings. It is off by default and returns AGENT_SWITCH_DISABLED when off. Switches the active Antigravity account and restarts the desktop app after a short delay (default 3s). Checks active conversations/tasks/terminals first, excluding the caller conversationId when provided. With pickBest: true, picks the healthiest backup from local quota snapshots/reset projection (never remote internal APIs) and respects guard settings, including opt-in onboarding sync and natural pause.',
+      'Requires Agent Autonomous Switch (autoSwitchEnabled) in Advanced Settings. It is off by default and returns AGENT_SWITCH_DISABLED when off. When inPlaceSwitchEnabled is on, switches without restart by reloading language_server unless total memory reaches memoryMaxMb, which automatically falls back to a full Antigravity restart. When off, restarts the desktop app. Checks active work first, excluding the caller conversationId when provided. With pickBest: true, picks the healthiest backup from local quota snapshots/reset projection and respects opt-in onboarding sync and natural pause.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -139,6 +143,7 @@ function attachUsageMeta(candidate, usageById) {
 export function createMcpHandlers(options = {}) {
   const env = { ...process.env, ...(options.env || {}) };
   const paths = resolvePaths(env, options.pathOverrides);
+  const memoryMonitor = options.memoryMonitor || createMemoryMonitor({ env, measureFn: options.measureMemoryFn });
   const discoverHubFn = options.discoverLiveHub || discoverLiveHub;
   const detectActiveWorkFn = options.detectActiveWork || detectActiveWork;
   let quotaContextKey = '';
@@ -200,6 +205,8 @@ export function createMcpHandlers(options = {}) {
 
     if (name === 'get_switcher_status') {
       const ctx = await resolveLiveContext();
+      const settings = loadGuardSettings(paths);
+      const memoryUsage = settings.inPlaceSwitchEnabled ? await memoryMonitor.sample().catch(() => null) : null;
       return toolResult({
         ok: true,
         lsConnected: ctx.lsConnected,
@@ -210,8 +217,9 @@ export function createMcpHandlers(options = {}) {
         ),
         activeAccountId: ctx.activeAccount?.id || '',
         accountCount: ctx.accounts.length,
-        settings: loadGuardSettings(paths),
+        settings,
         quotaAlert: readQuotaAlertSnapshot(paths),
+        memoryUsage,
       });
     }
 
@@ -258,7 +266,7 @@ export function createMcpHandlers(options = {}) {
       }
 
       const sessionThresholds = computeSessionThresholds(settings.thresholdPercent, {
-        dynamicEnabled: settings.dynamicThresholdEnabled !== false,
+        dynamicEnabled: Boolean(settings.autoSwitchEnabled && settings.dynamicThresholdEnabled),
       });
 
       const usageById = new Map();
@@ -331,21 +339,34 @@ export function createMcpHandlers(options = {}) {
     }
 
     if (name === 'switch_account') {
-      const settings = loadGuardSettings(paths);
-      if (!settings.autoSwitchEnabled) {
-        return toolResult(
-          {
-            ok: false,
-            code: 'AGENT_SWITCH_DISABLED',
-            message:
-              'Agent Autonomous Switch is disabled in Advanced Settings. Ask the user to switch accounts manually in the sidebar or enable "Agent Autonomous Switch" first.',
-          },
-          true
-        );
-      }
+      return switchAccount(args);
+    }
+
+    return toolResult({ ok: false, code: 'UNKNOWN_TOOL', message: `Unknown tool: ${name}` }, true);
+  }
+
+  async function switchAccount(args) {
+    const settings = loadGuardSettings(paths);
+    if (!settings.autoSwitchEnabled) {
+      return toolResult(
+        {
+          ok: false,
+          code: 'AGENT_SWITCH_DISABLED',
+          message:
+            'Agent Autonomous Switch is disabled in Advanced Settings. Ask the user to switch accounts manually in the sidebar or enable "Agent Autonomous Switch" first.',
+        },
+        true
+      );
+    }
+    const lock = acquireSwitchLock(paths, { owner: 'mcp', ttlMs: SWITCH_JOB_LOCK_TTL_MS });
+    if (!lock.ok) {
+      return toolResult({ ok: false, code: 'SWITCH_IN_PROGRESS', message: 'An account switch or restart is already in progress.' }, true);
+    }
+    let dispatched = false;
+    try {
       const ctx = await resolveLiveContext();
       const cid = typeof args.conversationId === 'string' ? args.conversationId.trim() : '';
-      const force = Boolean(args.force);
+      const force = args.force === true || args.force === 'true';
       let targetAccountId = typeof args.accountId === 'string' ? args.accountId.trim() : '';
       let selectionSource = '';
       let selectionReason = '';
@@ -498,6 +519,15 @@ export function createMcpHandlers(options = {}) {
         // Ignore snapshot capture failures
       }
 
+      let memSample = null;
+      let memoryCapReached = false;
+      let inPlaceSwitch = false;
+      if (settings.inPlaceSwitchEnabled) {
+        memSample = await memoryMonitor.sample({ maxAgeMs: 5_000 }).catch(() => null);
+        memoryCapReached = shouldForceFullRestartForMemory(memSample, settings);
+        inPlaceSwitch = !memoryCapReached;
+        if (memoryCapReached) appendSwitchLog(paths, `MEMORY_CAP_FALLBACK totalMb=${memSample.totalMb} maxMb=${settings.memoryMaxMb}`);
+      }
       const job = prepareSwitchJob(paths, {
         mode: 'switch',
         accountId: targetAccountId,
@@ -507,29 +537,40 @@ export function createMcpHandlers(options = {}) {
         delayMs,
         resume,
         waitConversationIdle,
+        inPlaceSwitch,
+        memoryMaxMb: settings.memoryMaxMb,
         syncOnboarding: Boolean(settings.skipOnboardingPrompt),
         relaunchPauseMs: computeNaturalPauseMs({ enabled: settings.naturalPauseEnabled }),
       });
 
-      await spawnWorker(job.jobPath, paths.dataDir, ctx.lsEnv);
+      await spawnWorker(job.jobPath, paths.dataDir, { ...ctx.lsEnv, SWITCHER_SWITCH_LOCK_TOKEN: lock.token });
+      dispatched = true;
       ctx.quotaService.invalidateCache?.();
 
+      const when = waitConversationIdle
+        ? `本轮回复完成后（最多 ${Math.round(waitConversationIdle.maxWaitMs / 1000)} 秒）`
+        : `${settings.switchDelaySec} 秒后`;
+      const action = inPlaceSwitch
+        ? '免重启重载 language_server 切换'
+        : memoryCapReached
+          ? '因内存占用已达上限自动转为完整重启 Antigravity'
+          : '关闭并重启 Antigravity';
       return toolResult({
         ok: true,
         switching: true,
+        inPlaceSwitch,
+        memoryCapReached,
         targetAccountId,
         targetMaskedEmail: job.targetMaskedEmail || maskEmail(ctx.accounts.find((a) => a.id === targetAccountId)?.maskedEmail || ''),
         ...(selectionSource ? { selectionSource } : {}),
         ...(selectionReason ? { selectionReason } : {}),
         delaySec: settings.switchDelaySec,
         autoResumeScheduled: Boolean(resume),
-        message: waitConversationIdle
-          ? `已调度切换到 ${job.targetMaskedEmail}，将在本轮回复完成后（最多 ${Math.round(waitConversationIdle.maxWaitMs / 1000)} 秒）自动关闭并重启 Antigravity。`
-          : `已调度切换到 ${job.targetMaskedEmail}，将在 ${settings.switchDelaySec} 秒后关闭并重启 Antigravity。`,
+        message: `已调度切换到 ${job.targetMaskedEmail}，将在${when}${action}。`,
       });
+    } finally {
+      if (!dispatched) releaseSwitchLock(paths, lock.token);
     }
-
-    return toolResult({ ok: false, code: 'UNKNOWN_TOOL', message: `Unknown tool: ${name}` }, true);
   }
 
   async function handleJsonRpc(msg) {

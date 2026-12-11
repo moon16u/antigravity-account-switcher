@@ -7,7 +7,7 @@ English | [简体中文](README.zh-CN.md) | [Changelog](CHANGELOG.md)
 ![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-339933)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)
 
-A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **Google Antigravity 2.0** that manages multiple personal accounts with a **low-risk, local-first architecture**: official native Google sign-in, AES-256-GCM encrypted storage, local quota snapshots with reset-time estimation, and safe desktop restarts across Windows, WSL2, Linux, and macOS — built on **Node.js >= 18** with **zero external npm dependencies**, **zero outbound Google API calls**, and **zero idle polling**.
+A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **Google Antigravity 2.0** that manages multiple personal accounts with a **low-risk, local-first architecture**: official native Google sign-in, AES-256-GCM encrypted storage, local quota snapshots with reset-time estimation, and **Switch Without Restart** alongside safe desktop restarts across Windows, WSL2, Linux, and macOS — built on **Node.js >= 18** with **zero external npm dependencies**, **zero outbound Google API calls**, and **zero idle polling**.
 
 > [!IMPORTANT]
 > **Upgrade notice (`v0.2.x / v0.3.x` → `v0.4.0`)**: `v0.4.0` switches to a local-first, low-risk architecture with no outbound Google API calls, no binary extraction, and no 60s background polling. If you installed an earlier version, please run `git pull` inside the plugin directory and restart Antigravity.
@@ -33,7 +33,7 @@ A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **
   - Makes **no outbound calls** to Google APIs, runs **no binary OAuth extraction** or custom browser OAuth callbacks, and runs **no `setInterval` background polling**.
   - All RPC traffic stays strictly on loopback (`localhost` / `127.0.0.1` / `::1`) against your local Antigravity `language_server` using the host-injected CSRF token.
 - **Official Native Sign-In (`+ Add Account`)**:
-  - Clicking **`+ Add Account`** syncs and backs up your current session, signs out cleanly, and restarts Antigravity into Google's official sign-in screen.
+  - Clicking **`+ Add Account`** syncs and backs up your current session, signs out cleanly, and opens Google's official sign-in screen (reloading the local backend in place by default, or restarting the desktop app according to your switch settings).
   - Once signed in, click **`Save Account`** in the panel to encrypt and add the account to your local vault.
   - On **native Windows**, panel loading spawns zero child processes; clicking **Save Account** or backing up before a switch reads `gemini:antigravity` from Windows Credential Manager on demand (preferring Python `ctypes` `CredReadW`, with non-hidden `pwsh` / `powershell.exe` fallback).
 - **Local Quota Snapshots, Floating `View Usage` & `Switch by Quota`**:
@@ -45,22 +45,23 @@ A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **
 - **OS Keyring + AES-256-GCM Encrypted Vault (No Backup Bloat)**:
   - Encrypts saved accounts (`vault.enc.json`), the latest pre-switch safety backup (`last-token.enc.json`), and single-use switch jobs (`jobs/job-<uuid>.enc.json`) with a 256-bit AES-GCM master key stored in your **OS Keyring** (**Windows Credential Manager**, **macOS Keychain**, or **Linux / WSL2 Secret Service** when D-Bus is available), with verified automatic migration from legacy `vault.key` files and safe `0600` file fallback on headless / default WSL2 environments.
   - Switching accounts deduplicates and updates the active account in place inside `vault.enc.json`, overwrites the single `last-token.enc.json` file atomically, and deletes each one-time job file immediately on pickup — so repeated switching never accumulates leftover backup files.
-- **Adaptive Safe Shutdown & Relaunch**:
-  - Runs switches in a detached worker (`--detach-worker` double-fork on native Windows; `systemd-run --user --scope` on Linux/WSL2) so restarting Antigravity never kills the switch mid-flight.
-  - Respects Antigravity's *Keep In Menu Bar* (`runInBackground`) setting on Windows/WSL2, gracefully closes visible windows first, clears Windows Credential Manager via `cmdkey.exe` with file handoff, and applies an optional random **`3–8s` natural relaunch pause** (`naturalPauseEnabled`, default on).
-  - **Active-Work Guard**: checks running conversations, background tasks, terminals, and user child processes before closing the desktop app, pausing with **Recheck & Switch**, **Cancel**, or audited **Force Switch** (`FORCE_SWITCH_REQUESTED`).
+- **`Switch Without Restart`, `Memory Usage Cap` & Adaptive Safe Relaunch**:
+  - **`Switch Without Restart` (`inPlaceSwitchEnabled`, on by default)**: keeps the desktop window open while switching — signs out cleanly via local `AuthLogout`, applies an optional random **`3–8s` natural relaunch pause** (`naturalPauseEnabled`, default on), updates credentials, and reloads only the local `language_server` backend (automatically falling back to a full desktop restart if the backend cannot be reloaded or reaches Electron's rapid-restart cap).
+  - **Passive Memory Sampling & `Memory Usage Cap` (`memoryMaxMb`, default `4 GB`, selectable `2 GB–16 GB`)**: repeated in-place switches gradually increase resident renderer/webview memory; on-demand sampling (zero background timers) displays current total memory inline, and automatically falls back to a full desktop restart whenever total memory reaches your configured cap.
+  - **Detached Execution & Full-Restart Fallback**: runs switches in a detached worker (`--detach-worker` double-fork on native Windows; `systemd-run --user --scope` on Linux/WSL2) coordinated by a cross-process `switch.lock`; full restarts respect Antigravity's *Keep In Menu Bar* (`runInBackground`) tray mode on Windows/WSL2 and clear Windows Credential Manager via `cmdkey.exe` with safe file handoff.
+  - **Active-Work Guard**: checks running conversations, background tasks, terminals, and user child processes before switching, pausing with **Recheck & Switch**, **Cancel**, or audited **Force Switch** (`FORCE_SWITCH_REQUESTED`).
 - **Event-Driven Quota Alerts, MCP Tools & Hard Agent Permission Gate**:
-  - **Conversation-driven monitoring**: `PostInvocation` (`hooks.json` → `scripts/quota-hook.mjs`) writes a throttled local trigger file watched by the Sidecar via `fs.watch`, updating `quota-alert.json` only during active conversations (zero idle requests). `PreInvocation` reads the local snapshot in milliseconds and injects per-conversation, per-level alerts (**`soft`** wrap-up reminder → **`hard`** switch alert) using per-session jittered thresholds (`dynamicThresholdEnabled`, default on).
-  - **Bundled stdio MCP server (`0.7.3`) & `/switch-account` skill**: exposes `get_switcher_status`, `list_accounts`, `get_quota` (live local RPC for active account, local snapshot projection for inactive accounts), and `switch_account` (`pickBest: true` ranks from local snapshots with least-recently-used unsnapshotted fallback).
+  - **Conversation-driven monitoring**: `PostInvocation` (`hooks.json` → `scripts/quota-hook.mjs`) writes a throttled local trigger file watched by the Sidecar via `fs.watch`, updating `quota-alert.json` only during active conversations (also synced at zero extra RPC cost whenever you inspect live usage in the panel; strictly zero idle requests). `PreInvocation` reads the local snapshot in milliseconds and injects per-conversation, per-level alerts (**`soft`** wrap-up reminder → **`hard`** switch alert).
+  - **Bundled stdio MCP server (`0.8.0`) & `/switch-account` skill**: exposes `get_switcher_status`, `list_accounts`, `get_quota` (live local RPC for active account, local snapshot projection for inactive accounts), and `switch_account` (`pickBest: true` ranks from local snapshots with least-recently-used unsnapshotted fallback).
   - **Hard Permission Gate (`Agent Autonomous Switch`, default OFF)**:
-    - When **OFF**, the Agent is strictly **read-only** (status, quota, low-quota reminders). Calling `switch_account` fails closed at the MCP server with `AGENT_SWITCH_DISABLED`, and **Auto-Resume After Switch** is automatically turned off and greyed out in the UI.
-    - When **ON**, the Agent is authorized to switch on request or at the low-quota hard floor (still protected by the active-work guard), and **Auto-Resume After Switch** can be toggled independently to resume your conversation after restart once the new backend is ready (automatically skipping duplicate wakeups if Antigravity's native restart-resume has already resumed the conversation).
-  - **Native-Style UI, Clean Advanced Settings & Manual Release Updater**: aligned with Antigravity Desktop's design language (flat hairline-divided account list with inline Gemini quota badges, outlined pill buttons, smooth sliding toggle switches, bundled offline **Google Sans** font, floating `View Usage` popovers, native `<dialog>` confirmations with zero layout shift, and native popover `ⓘ` tooltips with **`Low risk:`** / **`Medium risk:`** labels), dedicated `25 req/min` settings rate-limit cooldown, opt-in **Skip Repeated Onboarding Modal** (`skipOnboardingPrompt`, default OFF), **Alert Threshold** (`10%–50%`), and a strictly manual **Plugin Update** row (zero background checks; supports both clean `.git` fast-forward and hardened pure-Node `.tar.gz` updates, followed by a guarded credential-preserving restart).
+    - When **OFF**, the Agent is strictly **read-only** (status, quota, low-quota reminders). Calling `switch_account` fails closed at the MCP server with `AGENT_SWITCH_DISABLED`, both **Dynamic Threshold Range** and **Auto-Resume After Switch** are dimmed in the UI, and manual low-quota alerts evaluate against your exact **Low-Quota Alert Threshold**.
+    - When **ON**, the Agent is authorized to switch on request or at the low-quota hard floor (still protected by the active-work guard), and **Dynamic Threshold Range** (`dynamicThresholdEnabled`) plus **Auto-Resume After Switch** can be toggled independently to wake your conversation once the new backend is ready (automatically skipping duplicate wakeups if Antigravity's native restart-resume has already resumed the conversation).
+  - **Native-Style UI, Clean Advanced Settings & Manual Release Updater**: aligned with Antigravity Desktop's design language (flat hairline-divided account list with inline Gemini quota badges, outlined pill buttons, smooth sliding toggle switches, bundled offline **Google Sans** font, floating `View Usage` popovers, native `<dialog>` confirmations with zero layout shift, and native popover `ⓘ` tooltips), dedicated `25 req/min` settings rate-limit cooldown, **Low-Quota Alert Threshold** (`10%–50%`), opt-in **Skip Repeated Onboarding Modal** (`skipOnboardingPrompt`, default OFF), and a strictly manual **Plugin Update** row (zero background checks; supports both clean `.git` fast-forward and hardened pure-Node `.tar.gz` updates, followed by a guarded credential-preserving restart).
 
 ## Scope & Known Limitations
 
 1. **Personal Accounts Only**: Supports consumer Google accounts (`auth_method: "consumer"`); enterprise / Google Workspace SSO tokens are rejected.
-2. **Desktop Restart Required**: Because Antigravity keeps the active session inside its running `language_server`, switching accounts closes the desktop app, waits for `language_server` to exit cleanly, swaps credentials, and relaunches.
+2. **Switch Without Restart & Resident Memory**: By default, **Switch Without Restart** reloads the local `language_server` backend without closing the desktop window; repeated in-place switches gradually add resident memory and automatically fall back to a full desktop restart once **Memory Usage Cap** (or Electron's rapid-restart limit) is reached. Turning the toggle off always performs a full desktop restart.
 3. **Inactive Usage Is a Local Estimate**: Inactive accounts display their last captured local snapshot plus reset-time projection — never remote polling. Exact figures refresh once you switch to that account.
 4. **Native Sign-In Only**: Adding accounts relies on Antigravity's built-in Google sign-in flow (no self-hosted browser OAuth or binary extraction).
 5. **Static Outer Tab Title**: Antigravity manifests currently accept static strings only, so the Plugins entry and side-pane tab always display **`Account Switcher`**, while all content inside the panel supports **`中 / EN`** switching.
@@ -137,6 +138,7 @@ Runtime data is isolated from plugin source files under `~/.gemini/antigravity/s
 - `last-token.enc.json` — Single-file encrypted pre-switch backup, atomically overwritten on each switch (`0600` on Unix)
 - `jobs/job-<uuid>.enc.json` — Single-use encrypted switch job, deleted immediately when picked up
 - `switch.log` — Sanitized audit and diagnostic log (masked emails and status codes only; never logs tokens)
+- `switch.lock` — Cross-process atomic switch mutex with dead-PID stale-lock recovery
 - `settings.json` — Advanced Settings state (`0600` on Unix)
 - `quota-snapshots.json` — Local per-account quota snapshots for reset-time projection (`0600` on Unix)
 - `quota-alert.json` — Sanitized active-account quota alert snapshot and recommended backup
@@ -145,7 +147,7 @@ Runtime data is isolated from plugin source files under `~/.gemini/antigravity/s
 
 ## Security Architecture
 
-- **Auth Gate & Rate Limits**: Every Sidecar API requires the host-injected `ANTIGRAVITY_SIDECAR_UI_TOKEN` (`403` when missing), enforces sliding-window rate limits (`60/min` reads, `30/min` usage, `25/min` settings with `Retry-After`, `10/min` heavy writes), and guards switches with a `15s` lock.
+- **Auth Gate & Rate Limits**: Every Sidecar API requires the host-injected `ANTIGRAVITY_SIDECAR_UI_TOKEN` (`403` when missing), enforces sliding-window rate limits (`60/min` reads, `30/min` usage, `25/min` settings with `Retry-After`, `10/min` heavy writes), and coordinates switches with a cross-process `switch.lock` mutex.
 - **Strict CSP & DOM-Safe UI**: Serves strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `Permissions-Policy`. The frontend builds DOM nodes exclusively via `textContent` and `createElement` (zero `innerHTML`, `eval`, or inline scripts/styles).
 - **OS Keyring Envelope Encryption & Local Threat Model**: Every encrypted envelope uses AES-256-GCM with a fresh 12-byte IV and 16-byte auth tag; any tampering fails decryption. On Windows, macOS, and D-Bus desktop Linux, the 256-bit master key is stored in the OS Keyring (`antigravity-account-switcher:vault-key`) rather than alongside `vault.enc.json` on disk, with secrets passed strictly over `stdin` (never CLI arguments), in-process memory caching, and mandatory read-back verification before wiping any legacy `vault.key` file. You can inspect the stored entry on Windows via **Control Panel → Credential Manager → Windows Credentials → Generic Credentials → `antigravity-account-switcher:vault-key`** (or `cmdkey /list:antigravity-account-switcher:vault-key`), and on macOS via **Keychain Access → login → `antigravity-account-switcher`**. This defends against directory exfiltration, accidental cloud sync, and cross-user reads; as with all passwordless desktop keyrings, it cannot defend against malware already running with full same-user permissions. On environments without an OS Keyring (such as default WSL2), it falls back cleanly to a `0600` `vault.key` file.
 - **Prompt-Injection Hardening on Auto-Resume**: MCP `switch_account` does not accept arbitrary agent-supplied resume prompts; when **Auto-Resume After Switch** is enabled, the worker always sends a fixed, benign wakeup message to prevent indirect prompt injection from persisting across account switches.
@@ -156,28 +158,29 @@ Runtime data is isolated from plugin source files under `~/.gemini/antigravity/s
 
 ## Repository Structure
 
-- `plugin.json` — Plugin manifest (`antigravity-account-switcher`, `0.7.3`)
-- `mcp_config.json` / `scripts/mcp-server.mjs` — Bundled zero-dependency stdio MCP server (`0.7.3`)
+- `plugin.json` — Plugin manifest (`antigravity-account-switcher`, `0.8.0`)
+- `mcp_config.json` / `scripts/mcp-server.mjs` — Bundled zero-dependency stdio MCP server (`0.8.0`)
 - `hooks.json` / `scripts/quota-hook.mjs` — Lightweight `PreInvocation` & `PostInvocation` hooks
 - `skills/switch-account/SKILL.md` — `/switch-account` agent workflow skill
 - `sidecars/switcher/main.mjs` — Sidecar HTTP server, `fs.watch` event-driven quota refresh, security gates & rate limits
+- `sidecars/switcher/memory-monitor.mjs` — On-demand cross-platform Antigravity memory sampler (zero background polling, powers `Memory Usage Cap`)
 - `sidecars/switcher/quota-snapshots.mjs` — Local quota snapshot store, active-account LS query & reset-time projection
 - `sidecars/switcher/quota-guard.mjs` — Soft/hard threshold evaluation, dynamic jitter, natural pause, backup ranking & hub discovery
 - `sidecars/switcher/key-store.mjs` — OS Keyring vault master-key storage (Windows Credential Manager, macOS Keychain, Linux Secret Service), stdin-only writes, verified migration & file fallback
-- `sidecars/switcher/vault.mjs` — AES-256-GCM vault, atomic writes & switch job preparation
+- `sidecars/switcher/vault.mjs` — AES-256-GCM vault, cross-process switch lock, atomic writes & switch job preparation
 - `sidecars/switcher/token-store.mjs` — Cross-platform credential storage (macOS Keychain, Linux Secret Service, on-demand Windows Credential Manager + `cmdkey.exe`, WSL2 file store)
 - `sidecars/switcher/platform.mjs` — Runtime detection, path translation, desktop relaunch & opt-in onboarding sync
 - `sidecars/switcher/active-work.mjs` — Pre-switch loopback RPC & user child-process guard
-- `sidecars/switcher/switcher-worker.mjs` — Detached switch, native sign-in & desktop restart worker (with native restart-resume deduplication)
+- `sidecars/switcher/switcher-worker.mjs` — Detached switch-without-restart / full-restart, native sign-in & auto-resume worker
 - `sidecars/switcher/updater.mjs` — Strictly manual GitHub Release checker & updater (git fast-forward + pure-Node USTAR/PAX tarball verifier with allowlisted redirects and atomic writes)
 - `sidecars/switcher/public/` — Auxiliary-pane UI (`index.html`, `app.js`, `styles.css`, and offline `fonts/GoogleSans-Latin.woff2` under `OFL-1.1`)
-- `sidecars/switcher/test/` — Isolated unit & integration test suites (`102` tests across `switcher.test.mjs`, `mcp-and-hook.test.mjs`, and `updater-and-resume.test.mjs`)
+- `sidecars/switcher/test/` — Isolated unit & integration test suites (`138` tests across `in-place-and-memory.test.mjs`, `switcher.test.mjs`, `mcp-and-hook.test.mjs`, and `updater-and-resume.test.mjs`)
 - `CHANGELOG.md` / `CHANGELOG.zh-CN.md` — Bilingual release changelog
 
 ## Running Tests
 
 ```bash
-node --test sidecars/switcher/test/switcher.test.mjs sidecars/switcher/test/mcp-and-hook.test.mjs sidecars/switcher/test/updater-and-resume.test.mjs
+node --test sidecars/switcher/test/in-place-and-memory.test.mjs sidecars/switcher/test/switcher.test.mjs sidecars/switcher/test/mcp-and-hook.test.mjs sidecars/switcher/test/updater-and-resume.test.mjs
 ```
 
 ```bash

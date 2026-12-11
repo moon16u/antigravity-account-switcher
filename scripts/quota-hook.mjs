@@ -108,13 +108,20 @@ export function resolveHookDataDir(env = process.env) {
   return resolve(env?.PLUGIN_DATA || join(appDataDir, 'plugin_data', 'antigravity-account-switcher'));
 }
 
+function pickHookBool(value, fallback) {
+  if (typeof value === 'boolean') return value;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  return fallback;
+}
+
 function readHookSettings(settingsPath) {
   const raw = readSafeJson(settingsPath) || {};
-  const autoSwitchEnabled = Boolean(raw.autoSwitchEnabled);
-  const autoResumeEnabled = autoSwitchEnabled && Boolean(raw.autoResumeEnabled);
+  const autoSwitchEnabled = pickHookBool(raw.autoSwitchEnabled, false);
+  const autoResumeEnabled = autoSwitchEnabled && pickHookBool(raw.autoResumeEnabled, false);
   const rawThreshold = Number(raw.thresholdPercent);
   return {
-    alertEnabled: raw.alertEnabled === undefined ? true : Boolean(raw.alertEnabled),
+    alertEnabled: pickHookBool(raw.alertEnabled, true),
     autoSwitchEnabled,
     autoResumeEnabled,
     thresholdPercent: Number.isFinite(rawThreshold)
@@ -287,19 +294,6 @@ function handlePreInvocation(input, env, { nowMs }) {
   const hookStatePath = assertInsideDir(dataDir, join(dataDir, 'hook-alert-state.json'));
 
   const settings = readHookSettings(settingsPath);
-  if (!settings.alertEnabled) {
-    return EMPTY_RESPONSE;
-  }
-
-  const snapshot = readSafeJson(snapshotPath);
-  if (!snapshot || snapshot.v !== 1) {
-    return EMPTY_RESPONSE;
-  }
-  const updatedMs = Date.parse(String(snapshot.updatedAt || ''));
-  if (!Number.isFinite(updatedMs) || nowMs - updatedMs > SNAPSHOT_STALE_MS) {
-    return EMPTY_RESPONSE;
-  }
-
   const cid = normalizeConversationId(input?.conversationId);
   const state = readSafeJson(hookStatePath);
   const conversations = Object.create(null);
@@ -311,14 +305,16 @@ function handlePreInvocation(input, env, { nowMs }) {
     }
   }
 
-  const level = normalizeAlertLevel(snapshot);
-  if (!snapshot.triggered || level === 'ok') {
-    if (cid && Object.prototype.hasOwnProperty.call(conversations, cid)) {
-      delete conversations[cid];
-      atomicWriteJson(hookStatePath, { v: 1, conversations });
-    }
-    return EMPTY_RESPONSE;
-  }
+  let mutated = false;
+  const injectSteps = [];
+  const snapshot = settings.alertEnabled ? readSafeJson(snapshotPath) : null;
+  const updatedMs = snapshot ? Date.parse(String(snapshot.updatedAt || '')) : NaN;
+  const quotaFresh = snapshot?.v === 1 && Number.isFinite(updatedMs) && nowMs - updatedMs <= SNAPSHOT_STALE_MS;
+  if (settings.alertEnabled && quotaFresh) {
+    const level = normalizeAlertLevel(snapshot);
+    if (!snapshot.triggered || level === 'ok') {
+      if (cid && conversations[cid]?.sig) { delete conversations[cid].sig; mutated = true; delete conversations[cid]; }
+    } else {
 
   const triggeredIds = Array.isArray(snapshot.triggeredBuckets)
     ? [...snapshot.triggeredBuckets].filter((b) => typeof b === 'string').sort().join(',')
@@ -328,32 +324,29 @@ function handlePreInvocation(input, env, { nowMs }) {
   // again when it later drops to 'hard', while same-level duplicates stay quiet.
   const sig = `${acctKey}|${level}|${triggeredIds}|${settings.autoSwitchEnabled ? 1 : 0}|${settings.autoResumeEnabled ? 1 : 0}`;
 
-  if (cid && conversations[cid]?.sig === sig) {
-    return EMPTY_RESPONSE;
-  }
-
-  if (cid) {
-    conversations[cid] = { sig, alertedAt: new Date(nowMs).toISOString() };
-    const entries = Object.entries(conversations);
-    if (entries.length > MAX_STATE_CONVERSATIONS) {
-      entries.sort((a, b) => Date.parse(String(b[1]?.alertedAt || '')) - Date.parse(String(a[1]?.alertedAt || '')));
-      const trimmed = Object.fromEntries(entries.slice(0, MAX_STATE_CONVERSATIONS));
-      atomicWriteJson(hookStatePath, { v: 1, conversations: trimmed });
-    } else {
-      atomicWriteJson(hookStatePath, { v: 1, conversations });
+      if (!cid || conversations[cid]?.sig !== sig) {
+        if (cid) { conversations[cid] = { ...conversations[cid], sig, alertedAt: new Date(nowMs).toISOString() }; mutated = true; }
+        // Do NOT attach `metadata` (`map<string, string>`) on HookSystemMessage:
+        // Antigravity language_server 2.38.0/2.39.0 `utils.ScrubInternalFields`
+        // (`proto_utils.go:34`) panics with `cannot convert string to message`
+        // whenever a protobuf map has scalar string values.
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: formatAlertMessage(snapshot, settings, cid, level),
+          },
+        });
+      }
     }
   }
 
-  return {
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage: formatAlertMessage(snapshot, settings, cid, level),
-          metadata: { source: 'antigravity-account-switcher/quota-guard', level },
-        },
-      },
-    ],
-  };
+  if (mutated) {
+    const entries = Object.entries(conversations);
+    if (entries.length > MAX_STATE_CONVERSATIONS) { entries.sort((a, b) => Date.parse(String(b[1]?.alertedAt || '')) - Date.parse(String(a[1]?.alertedAt || ''))); atomicWriteJson(hookStatePath, { v: 1, conversations: Object.fromEntries(entries.slice(0, MAX_STATE_CONVERSATIONS)) }); }
+    else atomicWriteJson(hookStatePath, { v: 1, conversations });
+  }
+  if (!injectSteps.length) return EMPTY_RESPONSE;
+  return { injectSteps };
+
 }
 
 export function evaluateHookInput(

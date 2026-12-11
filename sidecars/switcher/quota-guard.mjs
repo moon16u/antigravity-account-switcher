@@ -1,8 +1,8 @@
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { callLsRpc } from './active-work.mjs';
-import { atomicWriteFile, maskEmail, readSafeJsonFile } from './vault.mjs';
+import { atomicWriteFile, isPidAlive, maskEmail, readSafeJsonFile } from './vault.mjs';
 
 const MAX_GUARD_JSON_BYTES = 64 * 1024;
 const MAX_HUB_JSON_BYTES = 32 * 1024;
@@ -13,8 +13,10 @@ export const DEFAULT_GUARD_SETTINGS = Object.freeze({
   autoResumeEnabled: false,
   skipOnboardingPrompt: false,
   dynamicThresholdEnabled: true,
+  inPlaceSwitchEnabled: true,
   naturalPauseEnabled: true,
   thresholdPercent: 10,
+  memoryMaxMb: 4096,
   watchWeekly: true,
   watch5h: true,
   switchDelaySec: 3,
@@ -47,11 +49,18 @@ export function normalizeGuardSettings(raw, base = DEFAULT_GUARD_SETTINGS) {
   const defaultFor = (key) =>
     Object.hasOwn(fallback, key) ? fallback[key] ?? DEFAULT_GUARD_SETTINGS[key] : DEFAULT_GUARD_SETTINGS[key];
   const valueFor = (key, fallbackValue = defaultFor(key)) => Object.hasOwn(src, key) ? src[key] : fallbackValue;
-  const pickBool = (key, fallbackValue) => Boolean(valueFor(key, fallbackValue));
+  const parseBool = (value, fallbackValue) => {
+    if (value === true || value === 'true') return true;
+    if (value === false || value === 'false') return false;
+    return fallbackValue;
+  };
+  const defaultBool = (key) => parseBool(defaultFor(key), DEFAULT_GUARD_SETTINGS[key]);
+  const pickBool = (key, fallbackValue = defaultBool(key)) => parseBool(valueFor(key, fallbackValue), fallbackValue);
   const autoSwitchEnabled = pickBool('autoSwitchEnabled');
   const autoResumeEnabled = autoSwitchEnabled
-    ? pickBool('autoResumeEnabled', defaultFor('autoSwitchEnabled') && defaultFor('autoResumeEnabled'))
+    ? pickBool('autoResumeEnabled', defaultBool('autoSwitchEnabled') && defaultBool('autoResumeEnabled'))
     : false;
+  const rawMemMax = raw && typeof raw === 'object' && raw.memoryMaxMb !== undefined ? raw.memoryMaxMb : raw?.memoryThresholdMb;
 
   return {
     alertEnabled: pickBool('alertEnabled'),
@@ -59,8 +68,10 @@ export function normalizeGuardSettings(raw, base = DEFAULT_GUARD_SETTINGS) {
     autoResumeEnabled,
     skipOnboardingPrompt: pickBool('skipOnboardingPrompt'),
     dynamicThresholdEnabled: pickBool('dynamicThresholdEnabled'),
+    inPlaceSwitchEnabled: pickBool('inPlaceSwitchEnabled'),
     naturalPauseEnabled: pickBool('naturalPauseEnabled'),
     thresholdPercent: clampInt(valueFor('thresholdPercent'), 1, 50, defaultFor('thresholdPercent')),
+    memoryMaxMb: clampInt(rawMemMax ?? valueFor('memoryMaxMb'), 1024, 65536, defaultFor('memoryMaxMb')),
     watchWeekly: pickBool('watchWeekly'),
     watch5h: pickBool('watch5h'),
     switchDelaySec: clampInt(valueFor('switchDelaySec'), 1, 10, defaultFor('switchDelaySec')),
@@ -318,16 +329,6 @@ export function writeQuotaRefreshTrigger(paths, {
   return { written: true, throttled: false };
 }
 
-function defaultIsPidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
 function resolveAppDataRoot(env = process.env, appDataDir = '') {
   if (appDataDir) return resolve(appDataDir);
   if (env?.ANTIGRAVITY_APP_DATA_DIR) return resolve(env.ANTIGRAVITY_APP_DATA_DIR);
@@ -335,113 +336,140 @@ function resolveAppDataRoot(env = process.env, appDataDir = '') {
   return join(geminiDir, 'antigravity');
 }
 
-export function snapshotDaemonHubPids(env = process.env, { appDataDir = '' } = {}) {
-  const daemonDir = join(resolveAppDataRoot(env, appDataDir), 'daemon');
-  const pids = new Set();
-  let names;
-  try {
-    names = readdirSync(daemonDir);
-  } catch {
-    return pids;
-  }
-  for (const name of names) {
-    if (!/^hub_\d+\.json$/.test(name)) continue;
-    const obj = readSafeJsonFile(join(daemonDir, name), MAX_HUB_JSON_BYTES);
-    const pid = Number(obj?.pid);
-    if (Number.isSafeInteger(pid) && pid > 0) {
-      pids.add(pid);
-    }
-  }
-  return pids;
-}
-
-export async function discoverLiveHub(
-  env = process.env,
-  { appDataDir = '', excludePids = [], rpcFn = callLsRpc, timeoutMs = 1500, isPidAliveFn = defaultIsPidAlive } = {}
-) {
-  const directAddr = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
-  const directCsrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
-  if (directAddr && directCsrf && directAddr !== 'test.invalid') {
-    const directRes = await rpcFn(env, 'GetUserStatus', { timeoutMs }).catch(() => null);
-    if (directRes && typeof directRes === 'object') {
-      return {
-        lsAddress: directAddr,
-        csrfToken: directCsrf,
-        pid: 0,
-        lsVersion: String(env?.ANTIGRAVITY_LS_VERSION || ''),
-        userStatus: directRes.userStatus || null,
-      };
-    }
-  }
-
+function readDaemonHubCandidates(env, appDataDir) {
   const daemonDir = join(resolveAppDataRoot(env, appDataDir), 'daemon');
   let names;
   try {
     names = readdirSync(daemonDir);
   } catch {
-    return null;
+    return [];
   }
-
-  const excludeSet = new Set(
-    (Array.isArray(excludePids) ? excludePids : [...(excludePids || [])])
-      .map((n) => Number(n))
-      .filter((n) => Number.isSafeInteger(n) && n > 0)
-  );
-
-  const hubFiles = [];
+  const hubs = [];
   for (const name of names) {
     if (!/^hub_\d+\.json$/.test(name)) continue;
     const fullPath = join(daemonDir, name);
     try {
       const st = lstatSync(fullPath);
-      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_HUB_JSON_BYTES) continue;
-      hubFiles.push({ fullPath, mtimeMs: st.mtimeMs });
+      if (!st.isFile() || st.size > MAX_HUB_JSON_BYTES) continue;
+      const data = readSafeJsonFile(fullPath, MAX_HUB_JSON_BYTES);
+      const pid = Number(data?.pid);
+      if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+      const httpPort = Number(data.httpPort);
+      const httpsPort = Number(data.httpsPort);
+      const addresses = [];
+      for (const [protocol, port] of [['http', httpPort], ['https', httpsPort]]) {
+        if (Number.isSafeInteger(port) && port > 0 && port <= 65535) {
+          addresses.push(`${protocol}://127.0.0.1:${port}`);
+        }
+      }
+      hubs.push({
+        hubKey: `${name}|${pid}|${Number.isSafeInteger(httpPort) ? httpPort : 0}|${Number.isSafeInteger(httpsPort) ? httpsPort : 0}|${Math.trunc(st.mtimeMs)}`,
+        pid,
+        addresses,
+        csrfToken: typeof data.csrfToken === 'string' ? data.csrfToken.trim() : '',
+        lsVersion: typeof data.lsVersion === 'string' ? data.lsVersion : '',
+        mtimeMs: st.mtimeMs,
+      });
     } catch {
-      // Ignore vanished hub files
+      // Ignore vanished hub files.
+    }
+  }
+  return hubs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+export function snapshotDaemonHubPids(env = process.env, { appDataDir = '' } = {}) {
+  return new Set(readDaemonHubCandidates(env, appDataDir).map(({ pid }) => pid));
+}
+
+export function snapshotDaemonHubKeys(env = process.env, { appDataDir = '' } = {}) {
+  return new Set(
+    readDaemonHubCandidates(env, appDataDir)
+      .map(({ hubKey }) => hubKey)
+      .filter(Boolean)
+  );
+}
+
+function normalizedHubEndpoint(address) {
+  try {
+    const url = new URL(address.includes('://') ? address : `http://${address}`);
+    const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+    return `${url.protocol}//${url.hostname}:${port}`;
+  } catch {
+    return '';
+  }
+}
+
+export async function discoverLiveHub(
+  env = process.env,
+  {
+    appDataDir = '',
+    excludePids = [],
+    skipPids = [],
+    excludeHubKeys = [],
+    rpcFn = callLsRpc,
+    timeoutMs = 1500,
+    signal,
+    isPidAliveFn = isPidAlive,
+  } = {}
+) {
+  const deadline = Date.now() + timeoutMs;
+  const excludeSet = new Set(Array.from(excludePids || [], Number));
+  const skipSet = new Set(Array.from(skipPids || [], Number));
+  const excludeKeySet = new Set(Array.from(excludeHubKeys || [], (k) => String(k || '').trim()).filter(Boolean));
+  const probe = async (probeEnv) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || signal?.aborted) return null;
+    return rpcFn(probeEnv, 'GetUserStatus', { timeoutMs: remaining, signal }).catch(() => null);
+  };
+  const directAddr = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const directCsrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  let hubs;
+  if (directAddr && directCsrf && directAddr !== 'test.invalid') {
+    const directRes = await probe(env);
+    if (directRes && typeof directRes === 'object') {
+      hubs = readDaemonHubCandidates(env, appDataDir);
+      const endpoint = normalizedHubEndpoint(directAddr);
+      const matches = hubs.filter((hub) => hub.csrfToken === directCsrf &&
+        hub.addresses.some((address) => normalizedHubEndpoint(address) === endpoint) &&
+        isPidAliveFn(hub.pid));
+      const hub = new Set(matches.map(({ pid }) => pid)).size === 1 ? matches[0] : null;
+      const isBlockedHub = Boolean(hub && (skipSet.has(hub.pid) || (hub.hubKey && excludeKeySet.has(hub.hubKey))));
+      const isFreshDirectHub = Boolean(hub?.hubKey && excludeKeySet.size > 0 && !excludeKeySet.has(hub.hubKey));
+      if (!isBlockedHub && (!hub || isFreshDirectHub || !excludeSet.has(hub.pid))) {
+        return {
+          lsAddress: directAddr,
+          csrfToken: directCsrf,
+          pid: hub?.pid ?? 0,
+          lsVersion: String(env?.ANTIGRAVITY_LS_VERSION || hub?.lsVersion || ''),
+          ...(hub?.hubKey ? { hubKey: hub.hubKey } : {}),
+          userStatus: directRes.userStatus || null,
+        };
+      }
     }
   }
 
-  hubFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-  for (const entry of hubFiles) {
-    let data;
-    try {
-      data = JSON.parse(readFileSync(entry.fullPath, 'utf8'));
-    } catch {
-      continue;
-    }
-    const pid = Number(data?.pid);
-    const csrfToken = typeof data?.csrfToken === 'string' ? data.csrfToken.trim() : '';
-    const httpPort = Number(data?.httpPort);
-    const httpsPort = Number(data?.httpsPort);
-    if (!Number.isSafeInteger(pid) || pid <= 0 || excludeSet.has(pid) || !csrfToken) {
-      continue;
-    }
-    if (!isPidAliveFn(pid)) {
-      continue;
-    }
-
-    const candidates = [];
-    if (Number.isSafeInteger(httpPort) && httpPort > 0 && httpPort <= 65535) {
-      candidates.push(`http://127.0.0.1:${httpPort}`);
-    }
-    if (Number.isSafeInteger(httpsPort) && httpsPort > 0 && httpsPort <= 65535) {
-      candidates.push(`https://127.0.0.1:${httpsPort}`);
-    }
-
-    for (const lsAddress of candidates) {
+  for (const { hubKey, pid, csrfToken, lsVersion, addresses } of hubs ?? readDaemonHubCandidates(env, appDataDir)) {
+    if (Date.now() >= deadline || signal?.aborted) break;
+    if (!csrfToken || skipSet.has(pid) || (hubKey && excludeKeySet.has(hubKey)) || !isPidAliveFn(pid)) continue;
+    // Electron reuses ANTIGRAVITY_SERVER_CSRF_TOKEN across in-place language_server restarts,
+    // while OS PID recycling can reuse a PID from a stale historical hub_*.json file.
+    // A newly written hub_<port>.json not in excludeKeySet proves a fresh Hub instance.
+    const isFreshHubFile = Boolean(hubKey && excludeKeySet.size > 0 && !excludeKeySet.has(hubKey));
+    if (excludeSet.has(pid) && !isFreshHubFile) continue;
+    for (const lsAddress of addresses) {
       const probeEnv = {
         ...env,
         ANTIGRAVITY_LS_ADDRESS: lsAddress,
         ANTIGRAVITY_CSRF_TOKEN: csrfToken,
       };
-      const res = await rpcFn(probeEnv, 'GetUserStatus', { timeoutMs }).catch(() => null);
+      const res = await probe(probeEnv);
       if (res && typeof res === 'object') {
         return {
           lsAddress,
           csrfToken,
           pid,
-          lsVersion: typeof data.lsVersion === 'string' ? data.lsVersion : '',
+          lsVersion,
+          ...(hubKey ? { hubKey } : {}),
           userStatus: res.userStatus || null,
         };
       }

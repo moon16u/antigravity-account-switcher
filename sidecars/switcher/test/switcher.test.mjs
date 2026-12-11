@@ -2395,6 +2395,7 @@ test('filesystem trigger refreshes quota, throttles a second write, and accepts 
   let quota = 0.01;
   const srv = await createApp({
     sidecarSdk: createTestSidecarSdk(), env,
+    triggerMinIntervalMs: 65_000,
     callLsRpc: async (_env, method) => {
       methods.push(method);
       if (method === 'GetUserStatus') return { userStatus: { email: 'watch@example.com' } };
@@ -2476,23 +2477,24 @@ test('public UI uses external assets and local quota and native account controls
   assert.match(css, /\.confirm-dialog::backdrop\s*\{/);
   assert.match(js, /\.showModal\(\)/);
   const toggleOrder = js.match(/const GUARD_TOGGLES = \[([\s\S]*?)\n  \];/)?.[1];
-  assert.match(toggleOrder, /guard-skip-onboarding[\s\S]*guard-auto-switch[\s\S]*guard-auto-resume/);
+  assert.match(toggleOrder, /guard-skip-onboarding[\s\S]*guard-auto-switch[\s\S]*guard-dynamic-threshold[\s\S]*guard-auto-resume/);
   const guardSwitches = html.match(/<button\b[^>]*\srole\s*=\s*(["'])switch\1[^>]*>/gi) || [];
   const guardSwitchIds = [
-    'guard-alert-enabled',
     'guard-watch-weekly',
     'guard-watch-5h',
-    'guard-dynamic-threshold',
+    'guard-alert-enabled',
+    'guard-in-place-switch',
     'guard-natural-pause',
     'guard-skip-onboarding',
     'guard-auto-switch',
+    'guard-dynamic-threshold',
     'guard-auto-resume',
   ];
   assert.deepEqual(guardSwitches.map(button => button.match(/\sid\s*=\s*(["'])([^"']+)\1/)?.[2]), guardSwitchIds);
   for (const [index, id] of guardSwitchIds.entries()) {
     const button = guardSwitches[index];
     const label = id === 'guard-alert-enabled' ? 'guard-alert-label' : id + '-label';
-    const checked = id === 'guard-dynamic-threshold' || id === 'guard-natural-pause';
+    const checked = ['guard-in-place-switch', 'guard-natural-pause'].includes(id);
     assert.match(button, /\stype\s*=\s*(["'])button\1/i);
     assert.match(button, /\sclass\s*=\s*(["'])(?:[^"']*\s)?guard-switch(?:\s[^"']*)?\1/i);
     assert.equal(button.match(/\saria-labelledby\s*=\s*(["'])([^"']+)\1/)?.[2], label);
@@ -2500,10 +2502,20 @@ test('public UI uses external assets and local quota and native account controls
     assert.match(button, /\sdisabled(?=[\s=>/])/i);
     assert.ok(js.includes(id));
   }
+  assert.match(html, /id="guard-threshold-row"/);
+  assert.match(html, /id="guard-threshold-label">低额度提醒阈值</);
+  assert.match(js, /guardThresholdLabel: '低额度提醒阈值'/);
+  assert.match(js, /guardThresholdLabel: 'Low-Quota Alert Threshold'/);
+  assert.match(html, /id="guard-memory-max-row"/);
+  assert.match(html, /id="guard-memory-max"/);
+  assert.match(html, /id="guard-in-place-switch-label">免重启切号</);
+  assert.doesNotMatch(html, /id="(?:memory-alert-banner|guard-memory-alert)"/);
+  assert.match(html, /id="guard-dynamic-threshold-row"[^>]*\bguard-row-disabled\b/);
   assert.match(html, /id="guard-auto-resume-row"[^>]*\bguard-row-disabled\b/);
   const resumeTipButton = html.match(/<button\b[^>]*aria-describedby="guard-auto-resume-tip"[^>]*>/);
   assert.ok(resumeTipButton);
   assert.doesNotMatch(resumeTipButton[0], /\sdisabled\b/);
+  assert.ok(js.includes('guard-dynamic-threshold-row'));
   assert.ok(js.includes('guard-auto-resume-row'));
   assert.ok(js.includes('guard-row-disabled'));
   assert.match(css, /\.guard-row-disabled \.guard-row-label > span:first-child\s*\{\s*color: var\(--sw-fg-faint\)/);
@@ -2511,12 +2523,21 @@ test('public UI uses external assets and local quota and native account controls
   assert.match(html, /id="guard-auto-switch-label">Agent 自主切号</);
   assert.match(js, /guardAutoSwitchLabel: 'Agent 自主切号'/);
   assert.match(js, /guardAutoSwitchLabel: 'Agent Autonomous Switch'/);
+  const posAlertEnabled = html.search(/\sid\s*=\s*(["'])guard-alert-enabled\1/);
+  const posThreshold = html.search(/<select\b[^>]*\sid\s*=\s*(["'])guard-threshold\1/);
+  const posInPlaceSwitch = html.search(/\sid\s*=\s*(["'])guard-in-place-switch\1/);
+  const posMemoryMax = html.search(/<select\b[^>]*\sid\s*=\s*(["'])guard-memory-max\1/);
+  const posNaturalPause = html.search(/\sid\s*=\s*(["'])guard-natural-pause\1/);
   const posSkipOnboarding = html.search(/\sid\s*=\s*(["'])guard-skip-onboarding\1/);
   const posAutoSwitch = html.search(/\sid\s*=\s*(["'])guard-auto-switch\1/);
+  const posDynamicThreshold = html.search(/\sid\s*=\s*(["'])guard-dynamic-threshold\1/);
   const posAutoResume = html.search(/\sid\s*=\s*(["'])guard-auto-resume\1/);
-  const posThreshold = html.search(/<select\b[^>]*\sid\s*=\s*(["'])guard-threshold\1/);
-  assert.ok(posSkipOnboarding > 0 && posSkipOnboarding < posAutoSwitch);
-  assert.ok(posAutoSwitch < posAutoResume && posAutoResume < posThreshold);
+  const posUpdate = html.search(/\sid\s*=\s*(["'])guard-update-btn\1/);
+  assert.ok(posAlertEnabled > 0 && posAlertEnabled < posThreshold);
+  assert.ok(posThreshold < posInPlaceSwitch && posInPlaceSwitch < posMemoryMax);
+  assert.ok(posMemoryMax < posNaturalPause && posNaturalPause < posSkipOnboarding);
+  assert.ok(posSkipOnboarding < posAutoSwitch && posAutoSwitch < posDynamicThreshold);
+  assert.ok(posDynamicThreshold < posAutoResume && posAutoResume < posUpdate);
   assert.doesNotMatch(html, /<input\b[^>]*\stype\s*=\s*(?:(["'])checkbox\1|checkbox(?=[\s/>]))/i);
   assert.doesNotMatch(html, /\sid\s*=\s*(?:(["'])guard-save-btn\1|guard-save-btn(?=[\s/>]))/i);
   assert.match(html, /<button\b[^>]*\sclass\s*=\s*(["'])(?:[^"']*\s)?info-tip-btn(?:\s[^"']*)?\1/i);
@@ -2733,4 +2754,184 @@ test('tokenless inactive usage is local and live status takes precedence over a 
   assert.equal(rpc.mock.callCount(), 0);
   assert.equal((await usage(active.id)).source, 'live');
   assert.deepEqual(Object.keys(loadQuotaSnapshots(paths).accounts), [active.id]);
+});
+
+test('guard rows stay flush-left and enforce parent-child UI and quota threshold linkages', async (t) => {
+  const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const js = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+
+  // 1. Every .guard-row is flat and flush-left: zero left-indent CSS overrides and zero '↳' markers
+  assert.doesNotMatch(html, /↳/);
+  assert.doesNotMatch(js, /↳/);
+  for (const [, selector, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (/(?:\.guard-row|#guard-[\w-]+-row)\b/.test(selector)) {
+      assert.doesNotMatch(
+        body,
+        /\b(?:padding-left|padding-inline-start|margin-left|margin-inline-start)\s*:/i,
+        `Unexpected left indent in selector: ${selector.trim()}`
+      );
+    }
+  }
+  const guardForm = html.match(/<div id="guard-settings-form" class="guard-list">([\s\S]*?)\n            <\/div>\s*\n          <\/div>\s*\n        <\/details>/)?.[1];
+  assert.ok(guardForm);
+  assert.equal((guardForm.match(/<div(?:\s+id="[^"]+")?\s+class="guard-row(?=["\s])/g) || []).length, 12);
+
+  // 2. Backend + UI parent-child linkages
+  const { env, paths } = makeSandbox(t);
+  savedAccount(paths, 'active@example.com');
+  writeFileSync(paths.tokenPath, makeSampleToken('active@example.com'));
+
+  const srv = await createApp({
+    sidecarSdk: createTestSidecarSdk(),
+    env,
+    uiToken: 'linkage-ui-token',
+    watchTriggers: false,
+    measureMemoryFn: async () => ({ runtime: 'test', totalMb: 1536 }),
+    callLsRpc: async (_env, method) => method === 'GetUserStatus'
+      ? { userStatus: { email: 'active@example.com', tierName: 'Google AI Pro' } }
+      : quotaSummary(0.11),
+  });
+  t.after(() => srv.close());
+
+  const elements = new Map();
+  const docEvents = new Map();
+  const makeElement = (initialClasses = []) => {
+    const classes = new Set(initialClasses);
+    const attrs = new Map();
+    return {
+      dataset: {},
+      children: [],
+      value: '10',
+      disabled: true,
+      textContent: '',
+      options: [{ value: '10' }, { value: '20' }, { value: '4096' }],
+      get parentElement() {
+        return makeElement();
+      },
+      classList: {
+        toggle(cls, force) {
+          const add = force === undefined ? !classes.has(cls) : Boolean(force);
+          if (add) classes.add(cls);
+          else classes.delete(cls);
+          return add;
+        },
+        contains(cls) {
+          return classes.has(cls);
+        },
+        add(cls) {
+          classes.add(cls);
+        },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.get(k) ?? null;
+      },
+      hasAttribute(k) {
+        return attrs.has(k);
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
+      hasChildNodes: () => false,
+      appendChild() {},
+      append() {},
+      insertBefore() {},
+      remove() {},
+      replaceChildren() {},
+      querySelector: (sel) => (sel.startsWith('[data-saved-') || sel.includes(':popover-open') ? null : makeElement()),
+      querySelectorAll: () => [],
+      addEventListener(type, handler) {
+        this[type] = handler;
+      },
+    };
+  };
+
+  for (const id of ['guard-dynamic-threshold-row', 'guard-auto-resume-row']) {
+    elements.set(id, makeElement(['guard-row-disabled']));
+  }
+
+  runInNewContext(js, {
+    HTMLButtonElement: { prototype: { interestForElement: true } },
+    window: {
+      addEventListener() {},
+      sidecar: {
+        fetch: async (path, init = {}) => srv.app.dispatch(new Request('http://127.0.0.1' + path, {
+          method: init.method || 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'linkage-ui-token' },
+          body: init.body || '{}',
+        })),
+      },
+    },
+    navigator: { language: 'zh-CN' },
+    document: {
+      documentElement: makeElement(),
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, makeElement());
+        return elements.get(id);
+      },
+      addEventListener(type, handler) {
+        docEvents.set(type, handler);
+      },
+      createElement: () => makeElement(),
+      createElementNS: () => makeElement(),
+      createDocumentFragment: () => makeElement(),
+      createTextNode: () => makeElement(),
+      querySelectorAll: () => [],
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+  }, { contextCodeGeneration: { strings: false, wasm: false } });
+
+  docEvents.get('DOMContentLoaded')();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+
+  // Initial state: alertEnabled=true, inPlaceSwitchEnabled=true, autoSwitchEnabled=false, dynamicThresholdEnabled=true (saved)
+  assert.equal(elements.get('guard-threshold-label').textContent, '低额度提醒阈值');
+  assert.equal(elements.get('guard-threshold-row').classList.contains('guard-row-disabled'), false);
+  assert.equal(elements.get('guard-threshold').disabled, false);
+  assert.equal(elements.get('guard-dynamic-threshold-row').classList.contains('guard-row-disabled'), true);
+  assert.equal(elements.get('guard-dynamic-threshold').disabled, true);
+  assert.equal(elements.get('guard-dynamic-threshold').getAttribute('aria-checked'), 'false');
+
+  // With autoSwitchEnabled=false, refreshQuotaAlert uses exact thresholdPercent=10 (no floating soft split at 11%)
+  const exactAlert = await srv.refreshQuotaAlert({ forceRefresh: true });
+  assert.equal(exactAlert.level, 'ok');
+  assert.equal(exactAlert.softThresholdPercent, 10);
+  assert.equal(exactAlert.hardFloorPercent, 10);
+
+  // Clicking disabled dynamic-threshold switch while autoSwitchEnabled=false does nothing
+  await elements.get('guard-dynamic-threshold').click();
+  assert.equal(existsSync(paths.settingsPath), false);
+
+  // Turning alertEnabled=false dims #guard-threshold-row and disables #guard-threshold
+  await elements.get('guard-alert-enabled').click();
+  assert.equal(elements.get('guard-threshold-row').classList.contains('guard-row-disabled'), true);
+  assert.equal(elements.get('guard-threshold').disabled, true);
+
+  // Turning alertEnabled back to true restores #guard-threshold-row
+  await elements.get('guard-alert-enabled').click();
+  assert.equal(elements.get('guard-threshold-row').classList.contains('guard-row-disabled'), false);
+  assert.equal(elements.get('guard-threshold').disabled, false);
+
+  // Turning autoSwitchEnabled=true immediately lights up #guard-dynamic-threshold (true) and activates floating thresholds
+  await elements.get('guard-auto-switch').click();
+  assert.equal(elements.get('guard-dynamic-threshold-row').classList.contains('guard-row-disabled'), false);
+  assert.equal(elements.get('guard-dynamic-threshold').disabled, false);
+  assert.equal(elements.get('guard-dynamic-threshold').getAttribute('aria-checked'), 'true');
+  assert.equal(JSON.parse(readFileSync(paths.settingsPath, 'utf8')).dynamicThresholdEnabled, true);
+  const dynamicAlert = readQuotaAlertSnapshot(paths);
+  assert.ok(dynamicAlert.softThresholdPercent > dynamicAlert.hardFloorPercent);
+
+  // Turning autoSwitchEnabled=false dims #guard-dynamic-threshold visually while preserving dynamicThresholdEnabled=true on disk
+  await elements.get('guard-auto-switch').click();
+  assert.equal(elements.get('guard-dynamic-threshold-row').classList.contains('guard-row-disabled'), true);
+  assert.equal(elements.get('guard-dynamic-threshold').disabled, true);
+  assert.equal(elements.get('guard-dynamic-threshold').getAttribute('aria-checked'), 'false');
+  assert.equal(JSON.parse(readFileSync(paths.settingsPath, 'utf8')).dynamicThresholdEnabled, true);
+  const revertedAlert = readQuotaAlertSnapshot(paths);
+  assert.equal(revertedAlert.softThresholdPercent, 10);
+  assert.equal(revertedAlert.hardFloorPercent, 10);
 });

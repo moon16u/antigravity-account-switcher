@@ -38,6 +38,9 @@ function makeSandboxPaths(t) {
     ...process.env,
     ANTIGRAVITY_GEMINI_DIR: geminiDir,
     ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir,
+    ANTIGRAVITY_APP_DATA_DIR: join(root, 'app'),
+    ANTIGRAVITY_WIN_APPDATA: join(root, 'Roaming'),
+    ANTIGRAVITY_WIN_LOCALAPPDATA: join(root, 'Local'),
     SWITCHER_DRY_RUN: '1',
   };
   const paths = resolvePaths(env, { dataDir, useKeyring: false });
@@ -144,9 +147,11 @@ test('resumeConversationAfterRelaunch skips send-message when native startup res
     env,
     {
       postHubReadyDelayMs: 0,
+      targetEmail: 'standby@example.com',
       cmdInfo: { bin: 'agentapi', prefixArgs: [] },
       discoverFn: async () => ({ lsAddress: 'http://127.0.0.1:41234', csrfToken: 'tok-1', pid: 9001 }),
       rpcFn: async (_env, method) => {
+        if (method === 'GetUserStatus') return { userStatus: { email: 'standby@example.com' } };
         assert.equal(method, 'GetAllCascadeTrajectories');
         return {
           trajectorySummaries: {
@@ -174,6 +179,7 @@ test('resumeConversationAfterRelaunch sends message when idle and fails open whe
   const calls = [];
   const baseOpts = {
     postHubReadyDelayMs: 0,
+    targetEmail: 'standby@example.com',
     cmdInfo: { bin: 'agentapi', prefixArgs: [] },
     discoverFn: async () => ({ lsAddress: 'http://127.0.0.1:41234', csrfToken: 'tok-1', pid: 9002 }),
     execFn: (bin, args) => calls.push({ bin, args }),
@@ -186,7 +192,9 @@ test('resumeConversationAfterRelaunch sends message when idle and fails open whe
     env,
     {
       ...baseOpts,
-      rpcFn: async () => ({ trajectorySummaries: { 'conv-idle-1': { status: 'CASCADE_RUN_STATUS_IDLE' } } }),
+      rpcFn: async (_env, method) => method === 'GetUserStatus'
+        ? { userStatus: { email: 'standby@example.com' } }
+        : { trajectorySummaries: { 'conv-idle-1': { status: 'CASCADE_RUN_STATUS_IDLE' } } },
     }
   );
   assert.equal(idleRes.ok, true);
@@ -199,7 +207,8 @@ test('resumeConversationAfterRelaunch sends message when idle and fails open whe
     env,
     {
       ...baseOpts,
-      rpcFn: async () => {
+      rpcFn: async (_env, method) => {
+        if (method === 'GetUserStatus') return { userStatus: { email: 'standby@example.com' } };
         throw new Error('RPC_TIMEOUT');
       },
     }
@@ -521,6 +530,7 @@ test('main.mjs sanitizes /api/update/* errors, caches running pluginVersion, and
     pathOverrides: { dataDir: paths.dataDir, useKeyring: false },
     pluginRoot: pluginDir,
     watchTriggers: false,
+    measureMemoryFn: async () => ({ runtime: 'test', totalMb: 500 }),
     getUserStatus: async () => ({ lsConnected: false, email: '', tierName: '' }),
     detectActiveWork: async () => ({ busy: false, count: 0, items: [] }),
     spawnWorker: async (jobPath) => {

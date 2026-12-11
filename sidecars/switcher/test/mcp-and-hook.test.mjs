@@ -10,6 +10,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
@@ -39,7 +40,7 @@ import {
   resumeConversationAfterRelaunch,
   waitForConversationIdleBeforeStop,
 } from '../switcher-worker.mjs';
-import { decryptPayload, getOrCreateKey, importAccount, loadVault, prepareSwitchJob, resolvePaths, saveVault } from '../vault.mjs';
+import { decryptPayload, getOrCreateKey, importAccount, loadVault, prepareSwitchJob, releaseSwitchLock, resolvePaths, saveVault } from '../vault.mjs';
 import { createMcpHandlers, parseJsonRpcBuffer } from '../../../scripts/mcp-server.mjs';
 import { evaluateHookInput } from '../../../scripts/quota-hook.mjs';
 
@@ -64,6 +65,8 @@ function makeSandbox(t) {
     ANTIGRAVITY_LS_ADDRESS: 'test.invalid',
     ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
     ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir,
+    ANTIGRAVITY_WIN_APPDATA: join(root, 'Roaming'),
+    ANTIGRAVITY_WIN_LOCALAPPDATA: join(root, 'Local'),
   };
   const paths = resolvePaths(env);
   assert.equal(paths.useKeyring, false);
@@ -369,6 +372,7 @@ test('switcher-worker prepareSwitchJob delay/resume and post-relaunch agentapi w
     { ...env, ELECTRON_RUN_AS_NODE: '1' },
     {
       previousHubPids: new Set([101]),
+      targetEmail: 'standby@example.com',
       runtime: 'linux',
       timeoutMs: 2000,
       pollIntervalMs: 5,
@@ -380,6 +384,7 @@ test('switcher-worker prepareSwitchJob delay/resume and post-relaunch agentapi w
         if (pollCount < 2) return null;
         return { lsAddress: 'http://127.0.0.1:45678', csrfToken: 'new-csrf', pid: 202 };
       },
+      rpcFn: async () => ({ userStatus: { email: 'standby@example.com' } }),
       execFn: (bin, args, opts) => {
         execCalls.push({ bin, args, env: opts.env });
       },
@@ -669,7 +674,8 @@ test('resumeConversationAfterRelaunch waits postHubReadyDelayMs after hub discov
     env,
     {
       runtime: 'linux',
-      timeoutMs: 2000,
+      targetEmail: 'standby@example.com',
+      timeoutMs: 5000,
       pollIntervalMs: 50,
       postHubReadyDelayMs: 2750,
       delayFn: async (ms) => {
@@ -681,6 +687,7 @@ test('resumeConversationAfterRelaunch waits postHubReadyDelayMs after hub discov
         if (pollCount < 2) return null;
         return { lsAddress: 'http://127.0.0.1:45679', csrfToken: 'mcp-ready-csrf', pid: 303 };
       },
+      rpcFn: async () => ({ userStatus: { email: 'standby@example.com' } }),
       execFn: (_bin, args) => {
         events.push(`exec:${args[0]}`);
       },
@@ -772,16 +779,16 @@ test('both quota hooks are registered and PostInvocation only writes a throttled
   assert.deepEqual(post(0), {});
   assert.equal(existsSync(paths.quotaTriggerPath), false);
   saveGuardSettings(paths, { alertEnabled: true });
-  assert.deepEqual(post(0), {});
+  assert.deepEqual(post(60_000), {});
   const first = readFileSync(paths.quotaTriggerPath, 'utf8');
   assert.deepEqual(JSON.parse(first), {
-    v: 1, event: 'PostInvocation', conversationId: 'conv-0', requestedAt: new Date(0).toISOString(),
+    v: 1, event: 'PostInvocation', conversationId: 'conv-60000', requestedAt: new Date(60_000).toISOString(),
   });
   if (process.platform !== 'win32') assert.equal(lstatSync(paths.quotaTriggerPath).mode & 0o777, 0o600);
-  assert.deepEqual(post(59_999), {});
+  assert.deepEqual(post(119_999), {});
   assert.equal(readFileSync(paths.quotaTriggerPath, 'utf8'), first);
-  assert.deepEqual(post(60_000), {});
-  assert.equal(readQuotaRefreshTrigger(paths).conversationId, 'conv-60000');
+  assert.deepEqual(post(120_000), {});
+  assert.equal(readQuotaRefreshTrigger(paths).conversationId, 'conv-120000');
   assert.equal(socket.mock.callCount(), 0);
   assert.equal(fetch.mock.callCount(), 0);
 });
@@ -796,14 +803,16 @@ test('PreInvocation re-alerts on escalation from soft wrap-up to hard switch and
   });
   store('soft', 16);
   const soft = pre().injectSteps[0].systemMessage;
-  assert.equal(soft.metadata.level, 'soft');
+  assert.equal('metadata' in soft, false);
+  assert.match(soft.systemMessage, /^\[Account Switcher 软性收尾预警\]/);
   assert.match(soft.systemMessage, /收尾阈值 17%/);
   assert.doesNotMatch(soft.systemMessage, /switch_account/);
   store('soft', 15);
   assert.deepEqual(pre(), { injectSteps: [] });
   store('hard', 9);
   const hard = pre().injectSteps[0].systemMessage;
-  assert.equal(hard.metadata.level, 'hard');
+  assert.equal('metadata' in hard, false);
+  assert.match(hard.systemMessage, /^\[Account Switcher 低额度预警\]/);
   assert.match(hard.systemMessage, /硬性阈值 9%/);
   assert.match(hard.systemMessage, /当前未开启「Agent 自主切号」（已禁止 Agent 通过 MCP 切号）/);
   assert.match(hard.systemMessage, /低额度状态及可用备用账号余量，提醒用户自行在右侧 Account Switcher 面板手动切换账号/);
@@ -820,7 +829,9 @@ test('PreInvocation re-alerts on escalation from soft wrap-up to hard switch and
   store('ok', 90);
   assert.deepEqual(pre(), { injectSteps: [] });
   store('soft', 17);
-  assert.equal(pre().injectSteps[0].systemMessage.metadata.level, 'soft');
+  const finalSoft = pre().injectSteps[0].systemMessage;
+  assert.equal('metadata' in finalSoft, false);
+  assert.match(finalSoft.systemMessage, /^\[Account Switcher 软性收尾预警\]/);
 });
 
 function mcpFixture(t, overrides = {}) {
@@ -831,17 +842,19 @@ function mcpFixture(t, overrides = {}) {
   const rpc = t.mock.fn(async () => geminiQuota(0.05));
   const mcp = createMcpHandlers({
     env,
+    measureMemoryFn: async () => ({ runtime: 'test', totalMb: 500 }),
     discoverLiveHub: async () => ({
       lsAddress: 'http://127.0.0.1:19456', csrfToken: 'test', pid: 123,
       userStatus: { email: 'active@example.com', userTier: { name: 'Pro' } },
     }),
     detectActiveWork: async () => ({ busy: false }),
     callLsRpc: rpc,
-    spawnWorker: path => {
+    spawnWorker: (path, _dataDir, workerEnv) => {
       jobs.push({
         job: decryptPayload(JSON.parse(readFileSync(path, 'utf8')), getOrCreateKey(paths)),
         outgoing: loadQuotaSnapshots(paths).accounts[active.id],
       });
+      releaseSwitchLock(paths, workerEnv.SWITCHER_SWITCH_LOCK_TOKEN);
     },
     ...overrides,
   });
@@ -859,8 +872,9 @@ function mcpFixture(t, overrides = {}) {
   return { paths, env, active, add, jobs, rpc, call, snapshot };
 }
 
-test('MCP stdio initializes at 0.7.3 and supports newline and Content-Length framing', (t) => {
+test('MCP stdio initializes at 0.8.0 and supports newline and Content-Length framing', (t) => {
   const { paths, env } = makeSandbox(t);
+  saveGuardSettings(paths, { inPlaceSwitchEnabled: false });
   importAccount(paths, { credentialText: makeSampleToken('stdio@example.com') });
   const status = JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_switcher_status' } });
   const input = [
@@ -872,7 +886,7 @@ test('MCP stdio initializes at 0.7.3 and supports newline and Content-Length fra
   const { rest, messages } = parseJsonRpcBuffer(runStdio(MCP_SERVER_PATH, input, env, paths.dataDir));
   assert.equal(rest.length, 0);
   assert.deepEqual(messages.map(m => [m.msg.id, m.framing]), [[1, 'line'], [2, 'line'], [3, 'content-length']]);
-  assert.equal(messages[0].msg.result.serverInfo.version, '0.7.3');
+  assert.equal(messages[0].msg.result.serverInfo.version, '0.8.0');
   assert.equal(messages[1].msg.result.tools.length, 4);
   const switchTool = messages[1].msg.result.tools.find(tool => tool.name === 'switch_account');
   assert.match(switchTool.description, /Agent Autonomous Switch \(autoSwitchEnabled\) in Advanced Settings/);

@@ -4,15 +4,17 @@
   const LANG_STORAGE_KEY = 'ag-switcher-lang';
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const USAGE_EXPAND_REFRESH_MS = 10_000;
+  const SWITCH_MEMORY_MAX_AGE_MS = 5_000;
   const GUARD_TOGGLES = [
-    ['guard-alert-enabled', 'alertEnabled'],
-    ['guard-watch-weekly', 'watchWeekly'],
-    ['guard-watch-5h', 'watch5h'],
-    ['guard-dynamic-threshold', 'dynamicThresholdEnabled', true],
+    ['guard-watch-weekly', 'watchWeekly', true],
+    ['guard-watch-5h', 'watch5h', true],
+    ['guard-alert-enabled', 'alertEnabled', true],
+    ['guard-in-place-switch', 'inPlaceSwitchEnabled', true],
     ['guard-natural-pause', 'naturalPauseEnabled', true],
-    ['guard-skip-onboarding', 'skipOnboardingPrompt'],
-    ['guard-auto-switch', 'autoSwitchEnabled'],
-    ['guard-auto-resume', 'autoResumeEnabled'],
+    ['guard-skip-onboarding', 'skipOnboardingPrompt', false],
+    ['guard-auto-switch', 'autoSwitchEnabled', false],
+    ['guard-dynamic-threshold', 'dynamicThresholdEnabled', true],
+    ['guard-auto-resume', 'autoResumeEnabled', false],
   ];
   const CONFIRM_TEXT = {
     switch: ['confirmSwitchTitle', 'confirmSwitchMsg', 'confirmSwitchBtn'],
@@ -20,6 +22,16 @@
     remove: ['confirmRemoveTitle', 'confirmRemoveMsg', 'confirmRemoveBtn'],
     'new-login': ['confirmNewLoginTitle', 'newLoginConfirmMsg', 'newLoginConfirmBtn'],
     restart: ['confirmRestartTitle', 'confirmRestartMsg', 'confirmRestartBtn'],
+  };
+  const CONFIRM_TEXT_IN_PLACE = {
+    switch: ['confirmSwitchTitle', 'confirmSwitchInPlaceMsg', 'confirmSwitchInPlaceBtn'],
+    'smart-switch': ['confirmSmartSwitchTitle', 'confirmSmartSwitchInPlaceSnapshotMsg', 'confirmSwitchInPlaceBtn'],
+    'new-login': ['confirmNewLoginTitle', 'newLoginConfirmInPlaceMsg', 'newLoginConfirmInPlaceBtn'],
+  };
+  const CONFIRM_TEXT_CAP_FALLBACK = {
+    switch: ['confirmSwitchTitle', 'confirmSwitchCapFallbackMsg', 'confirmSwitchBtn'],
+    'smart-switch': ['confirmSmartSwitchTitle', 'confirmSmartSwitchCapSnapshotMsg', 'confirmSwitchBtn'],
+    'new-login': ['confirmNewLoginTitle', 'newLoginConfirmCapMsg', 'newLoginConfirmBtn'],
   };
 
   const I18N = {
@@ -75,10 +87,17 @@
       cancelBtn: '取消',
       confirmSwitchTitle: '切换账号',
       confirmSwitchMsg: '确认切换到「{name}」？将先备份当前账号并重启 Antigravity 窗口。',
+      confirmSwitchInPlaceMsg: '确认切换到「{name}」？将先备份当前账号，免重启重载切换。',
+      confirmSwitchCapFallbackMsg: '确认切换到「{name}」？当前内存占用（约 {mem}）已达上限，本次将先备份当前账号并完整重启以释放内存。',
       confirmSwitchBtn: '确认切换并重启',
+      confirmSwitchInPlaceBtn: '确认免重启切换',
       confirmSmartSwitchTitle: '按余量切换',
       confirmSmartSwitchSnapshotMsg: '推荐切换到「{name}」，将先备份当前账号并重启 Antigravity 窗口。',
+      confirmSmartSwitchInPlaceSnapshotMsg: '推荐切换到「{name}」，将先备份当前账号，免重启重载切换。',
+      confirmSmartSwitchCapSnapshotMsg: '推荐切换到「{name}」。当前内存占用（约 {mem}）已达上限，本次将先备份当前账号并完整重启以释放内存。',
       confirmSmartSwitchFallbackMsg: '推荐切换到最久未使用的「{name}」（暂无本地快照），将先备份当前账号并重启 Antigravity 窗口。',
+      confirmSmartSwitchInPlaceFallbackMsg: '推荐切换到最久未使用的「{name}」（暂无本地快照），将先备份当前账号，免重启重载切换。',
+      confirmSmartSwitchCapFallbackMsg: '推荐切换到最久未使用的「{name}」（暂无本地快照）。当前内存占用（约 {mem}）已达上限，本次将先备份当前账号并完整重启以释放内存。',
       smartSwitchNoBackup: '暂无可切换的备用账号',
       smartSwitchNoHealthy: '所有备用账号本地估算均处于低额度，建议手动查看用量后再切换',
       smartSwitchQuotaWeekly: 'Gemini 周 {pct}%',
@@ -105,8 +124,8 @@
       guardAlertTip: '低风险：仅在对话进行时检查额度，空闲时不发起请求。',
       guardWatchWeeklyLabel: '监控 Gemini 周额度',
       guardWatch5hLabel: '监控 Gemini 5 小时额度',
-      guardThresholdLabel: '触发阈值',
-      guardThresholdTip: '剩余额度不高于此比例时触发提醒；开启动态阈值区间时作为浮动基准。',
+      guardThresholdLabel: '低额度提醒阈值',
+      guardThresholdTip: '剩余额度不高于此比例时触发提醒；开启「Agent 自主切号」与「动态阈值区间」时作为浮动基准。',
       guardUpdateLabel: '版本更新',
       guardUpdateTip: '仅在你手动点击时检查 GitHub 最新 Release；更新完成后需重启 Antigravity 生效，不会影响已保存账号数据。',
       updateCheckBtn: '检查更新',
@@ -123,15 +142,19 @@
       confirmRestartMsg: '即将关闭并重启 Antigravity 以应用插件更新，不会改动当前登录账号。',
       confirmRestartBtn: '确认重启',
       guardDynamicThresholdLabel: '动态阈值区间',
-      guardDynamicThresholdTip: '低风险：每次会话在基准阈值附近自动浮动，先提示收尾再进入切号，减少固定阈值特征。',
+      guardDynamicThresholdTip: '开启「Agent 自主切号」后生效，每次会话在基准阈值附近自动浮动，先提示收尾再进入切号，减少固定阈值特征。',
       guardNaturalPauseLabel: '切号自然停顿',
-      guardNaturalPauseTip: '低风险：关闭桌面端应用并更新登录态后，随机停顿 3–8 秒再重新启动。',
+      guardNaturalPauseTip: '退出旧登录态后随机停顿 3–8 秒再切换新账号，减少机械秒切特征。',
       guardAutoSwitchLabel: 'Agent 自主切号',
-      guardAutoSwitchTip: '中风险：关闭时禁止 Agent 切号；开启后授权 Agent 在低额度或指令下自主切号（仅在无其他并发会话或任务时生效），高频切换可能增加账号关联风险。',
+      guardAutoSwitchTip: '中风险：开启后授权 Agent 在低额度或指令下，且无其他并发会话或任务时自主切号，高频切换可能增加账号关联风险。',
       guardAutoResumeLabel: '切号后自动续跑',
       guardAutoResumeTip: '中风险：桌面端应用重启就绪后自动唤醒当前会话继续任务；需开启「Agent 自主切号」后才可启用。',
       guardSkipOnboardingLabel: '跳过重复条款弹窗',
       guardSkipOnboardingTip: '低风险：切号时同步更新本地引导记录，减少重复弹出的条款确认窗；关闭则不改动应用配置。',
+      guardInPlaceSwitchLabel: '免重启切号',
+      guardInPlaceSwitchTip: '低风险：切号时不重启桌面端应用，仅重载本地后端服务，多次切换会逐步增加驻留内存。',
+      guardMemoryMaxLabel: '内存占用上限',
+      guardMemoryMaxTip: '开启「免重启切号」后，若当前总内存占用达到此上限，切号时会自动回退为完整重启以释放内存。',
       guardInfoLabel: '设置说明',
       usageInlineWeekly: '周 {pct}%',
       usageInline5h: '5h {pct}%',
@@ -139,7 +162,10 @@
       usageInline5hEst: '5h ~100%',
       confirmNewLoginTitle: '添加账号',
       newLoginConfirmMsg: '将自动备份当前账号并重启 Antigravity，以未登录状态进入官方原生 Google 登录；登录完成后再点击「保存当前账号」纳入列表。',
+      newLoginConfirmInPlaceMsg: '将自动备份当前账号，免重启重置后端进入官方原生 Google 登录；登录完成后再点击「保存当前账号」纳入列表。',
+      newLoginConfirmCapMsg: '当前内存占用（约 {mem}）已达上限，本次将自动备份当前账号并完整重启以释放内存，进入官方原生 Google 登录；登录完成后再点击「保存当前账号」纳入列表。',
       newLoginConfirmBtn: '确认并重启',
+      newLoginConfirmInPlaceBtn: '确认并进入登录',
       logsSummary: '最近切换日志',
       noLogs: '暂无记录',
       footerNote: 'AES-256-GCM 本地加密保存 · 点击「切换」即可自动备份并重启切换账号',
@@ -149,6 +175,7 @@
       errActionFailed: '操作失败',
       errSwitchFailed: '切号失败',
       noticeNewLoginRestarting: '正在重启 Antigravity 以进入官方原生 Google 登录…',
+      noticeNewLoginInPlace: '正在免重启重置后端以进入官方原生 Google 登录…',
       noticeGuardCooldown: '高级设置保护中，请 {sec} 秒后再试',
       noticeGuardCooldownFallback: '高级设置保护中，请稍后再试',
       errGuardSave: '无法更新高级设置',
@@ -205,10 +232,17 @@
       cancelBtn: 'Cancel',
       confirmSwitchTitle: 'Switch Account',
       confirmSwitchMsg: 'Switch to "{name}"? Your current session will be backed up before Antigravity restarts.',
+      confirmSwitchInPlaceMsg: 'Switch to "{name}"? Your current session will be backed up and switched without restarting the app.',
+      confirmSwitchCapFallbackMsg: 'Switch to "{name}"? Memory usage (~{mem}) has reached your cap, so Antigravity will back up your session and perform a full restart to free memory.',
       confirmSwitchBtn: 'Switch & Restart',
+      confirmSwitchInPlaceBtn: 'Switch Now',
       confirmSmartSwitchTitle: 'Switch by Quota',
       confirmSmartSwitchSnapshotMsg: 'Recommended: switch to "{name}". Your current session will be backed up before Antigravity restarts.',
+      confirmSmartSwitchInPlaceSnapshotMsg: 'Recommended: switch to "{name}". Your current session will be backed up and switched without restarting the app.',
+      confirmSmartSwitchCapSnapshotMsg: 'Recommended: switch to "{name}". Memory usage (~{mem}) has reached your cap, so Antigravity will perform a full restart to free memory.',
       confirmSmartSwitchFallbackMsg: 'Recommended: switch to least-recently-used "{name}" (no local snapshot yet). Your current session will be backed up before Antigravity restarts.',
+      confirmSmartSwitchInPlaceFallbackMsg: 'Recommended: switch to least-recently-used "{name}" (no local snapshot yet). Your current session will be backed up and switched without restarting the app.',
+      confirmSmartSwitchCapFallbackMsg: 'Recommended: switch to least-recently-used "{name}" (no local snapshot yet). Memory usage (~{mem}) has reached your cap, so Antigravity will perform a full restart to free memory.',
       smartSwitchNoBackup: 'No backup accounts available to switch to.',
       smartSwitchNoHealthy: 'All backup accounts are locally estimated at low quota. Check usage manually before switching.',
       smartSwitchQuotaWeekly: 'Gemini weekly {pct}%',
@@ -235,8 +269,8 @@
       guardAlertTip: 'Low risk: Checks quota only during active conversations, with zero idle requests.',
       guardWatchWeeklyLabel: 'Watch Gemini Weekly Quota',
       guardWatch5hLabel: 'Watch Gemini 5-Hour Quota',
-      guardThresholdLabel: 'Alert Threshold',
-      guardThresholdTip: 'Triggers alerts when remaining quota is at or below this level, or serves as the base for dynamic thresholds.',
+      guardThresholdLabel: 'Low-Quota Alert Threshold',
+      guardThresholdTip: 'Triggers alerts when remaining quota is at or below this level; serves as the floating base when "Agent Autonomous Switch" and "Dynamic Threshold Range" are enabled.',
       guardUpdateLabel: 'Plugin Update',
       guardUpdateTip: 'Checks the latest GitHub Release only when you click; restart Antigravity after updating to apply changes. Saved accounts are untouched.',
       updateCheckBtn: 'Check for Updates',
@@ -253,15 +287,19 @@
       confirmRestartMsg: 'Antigravity will close and relaunch to apply the plugin update. Your active account will remain signed in.',
       confirmRestartBtn: 'Restart Now',
       guardDynamicThresholdLabel: 'Dynamic Threshold Range',
-      guardDynamicThresholdTip: 'Low risk: Varies soft wrap-up and switch thresholds slightly per session around the base value.',
+      guardDynamicThresholdTip: 'Active when "Agent Autonomous Switch" is enabled; varies soft wrap-up and switch thresholds slightly per session around the base value.',
       guardNaturalPauseLabel: 'Natural Relaunch Pause',
-      guardNaturalPauseTip: 'Low risk: Waits a random 3–8 seconds after closing the desktop app before relaunching.',
+      guardNaturalPauseTip: 'Waits a random 3–8 seconds after signing out before activating the next account, avoiding instant switch patterns.',
       guardAutoSwitchLabel: 'Agent Autonomous Switch',
-      guardAutoSwitchTip: 'Medium risk: Blocks Agent switching when off; when on, allows the Agent to switch accounts on low quota or request (only when no other sessions or tasks are running). Frequent switching may increase account-linkage risk.',
+      guardAutoSwitchTip: 'Medium risk: Allows the Agent to switch accounts autonomously on low quota or explicit instruction when no other chats or tasks are active. Frequent switching may increase account-linkage risk.',
       guardAutoResumeLabel: 'Auto-Resume After Switch',
       guardAutoResumeTip: 'Medium risk: Automatically resumes the current conversation after the desktop app restarts; requires "Agent Autonomous Switch" to be enabled.',
       guardSkipOnboardingLabel: 'Skip Repeated Onboarding Modal',
       guardSkipOnboardingTip: 'Low risk: Updates the local onboarding state on switch to reduce repeated terms prompts; leave off to avoid modifying app settings.',
+      guardInPlaceSwitchLabel: 'Switch Without Restart',
+      guardInPlaceSwitchTip: 'Low risk: Reloads only the local backend service without restarting the desktop app; repeated switches gradually increase retained memory.',
+      guardMemoryMaxLabel: 'Memory Usage Cap',
+      guardMemoryMaxTip: 'When "Switch Without Restart" is enabled, reaching this total memory cap automatically falls back to a full app restart on switch to free memory.',
       guardInfoLabel: 'Setting details',
       usageInlineWeekly: 'Wk {pct}%',
       usageInline5h: '5h {pct}%',
@@ -269,7 +307,10 @@
       usageInline5hEst: '5h ~100%',
       confirmNewLoginTitle: 'Add Account',
       newLoginConfirmMsg: 'Will back up your current account and restart Antigravity into official native Google sign-in. After signing in, click "Save Account" to add it to the list.',
+      newLoginConfirmInPlaceMsg: 'Will back up your current account and reload the backend into official native Google sign-in without closing the window. After signing in, click "Save Account" to add it to the list.',
+      newLoginConfirmCapMsg: 'Memory usage (~{mem}) has reached your cap, so Antigravity will back up your account and perform a full restart into official native Google sign-in. After signing in, click "Save Account" to add it to the list.',
       newLoginConfirmBtn: 'Confirm & Restart',
+      newLoginConfirmInPlaceBtn: 'Confirm & Sign In',
       logsSummary: 'Recent Switch Logs',
       noLogs: 'No logs yet',
       footerNote: 'AES-256-GCM encrypted locally · Click Switch to back up & relaunch',
@@ -279,6 +320,7 @@
       errActionFailed: 'Operation failed',
       errSwitchFailed: 'Switch failed',
       noticeNewLoginRestarting: 'Restarting Antigravity for official native Google sign-in…',
+      noticeNewLoginInPlace: 'Reloading backend for official native Google sign-in…',
       noticeGuardCooldown: 'Advanced Settings cooling down — please try again in {sec}s',
       noticeGuardCooldownFallback: 'Advanced Settings cooling down — please try again shortly',
       errGuardSave: 'Could not update advanced settings',
@@ -319,6 +361,8 @@
     },
   };
   let guardSaveQueue = Promise.resolve();
+  let confirmMemoryRefresh = null;
+  let switchStateTimer = null;
 
   function el(id) {
     return document.getElementById(id);
@@ -447,6 +491,54 @@
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
+    });
+  }
+
+  function formatMemorySize(mb) {
+    const value = Number(mb);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    if (value >= 1024) {
+      const gb = (value / 1024).toFixed(1);
+      return `${gb.endsWith('.0') ? gb.slice(0, -2) : gb} GB`;
+    }
+    return `${Math.round(value)} MB`;
+  }
+
+  function inPlaceSwitchEnabled() {
+    return state.data?.settings?.inPlaceSwitchEnabled !== false;
+  }
+
+  function isMemoryCapReached() {
+    const s = state.data?.settings;
+    const totalMb = Number(state.data?.memoryUsage?.totalMb) || 0;
+    return Boolean(s?.inPlaceSwitchEnabled !== false && totalMb > 0 && totalMb >= Number(s?.memoryMaxMb || 4096));
+  }
+
+  function confirmCopyFor(type) {
+    if (!inPlaceSwitchEnabled()) return CONFIRM_TEXT[type];
+    if (isMemoryCapReached() && CONFIRM_TEXT_CAP_FALLBACK[type]) return CONFIRM_TEXT_CAP_FALLBACK[type];
+    return CONFIRM_TEXT_IN_PLACE[type] || CONFIRM_TEXT[type];
+  }
+
+  function openSwitchConfirmation(confirmation) {
+    state.confirm = confirmation;
+    render();
+    const sampleAgeMs = Date.now() - state.data?.memoryUsage?.fetchedAtMs;
+    if (!inPlaceSwitchEnabled() || sampleAgeMs < SWITCH_MEMORY_MAX_AGE_MS || confirmMemoryRefresh) return;
+
+    confirmMemoryRefresh = apiPost('/api/state', { forceMemoryRefresh: true }).then(({ memoryUsage }) => {
+      if (!state.data || !inPlaceSwitchEnabled() || !memoryUsage) return;
+      if (state.data.memoryUsage?.fetchedAtMs > memoryUsage.fetchedAtMs) return;
+      const wasCapped = isMemoryCapReached();
+      const previousSize = formatMemorySize(state.data.memoryUsage?.totalMb);
+      state.data.memoryUsage = memoryUsage;
+      const isCapped = isMemoryCapReached();
+      if (!state.busy && CONFIRM_TEXT_IN_PLACE[state.confirm?.type] &&
+          (wasCapped !== isCapped || (isCapped && previousSize !== formatMemorySize(memoryUsage.totalMb)))) {
+        renderConfirmDialog(state.data);
+      }
+    }).catch(() => {}).finally(() => {
+      confirmMemoryRefresh = null;
     });
   }
 
@@ -830,6 +922,10 @@
     el('guard-auto-resume-tip').textContent = t('guardAutoResumeTip');
     el('guard-skip-onboarding-label').textContent = t('guardSkipOnboardingLabel');
     el('guard-skip-onboarding-tip').textContent = t('guardSkipOnboardingTip');
+    el('guard-in-place-switch-label').textContent = t('guardInPlaceSwitchLabel');
+    el('guard-in-place-switch-tip').textContent = t('guardInPlaceSwitchTip');
+    el('guard-memory-max-label').textContent = t('guardMemoryMaxLabel');
+    el('guard-memory-max-tip').textContent = t('guardMemoryMaxTip');
     for (const button of el('guard-settings-form').querySelectorAll('.info-tip-btn')) {
       button.setAttribute('aria-label', t('guardInfoLabel'));
     }
@@ -921,7 +1017,7 @@
     const isSmartSwitch = type === 'smart-switch';
     const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
     const account = accounts.find((acc) => acc.id === id);
-    const copy = CONFIRM_TEXT[type];
+    const copy = confirmCopyFor(type);
     const isOpen = isConfirmDialogOpen(dialog);
     if (!copy || (!isNewLogin && !isRestart && !account) || (isSmartSwitch && (!candidate || account.isActive))) {
       state.confirm = null;
@@ -953,13 +1049,19 @@
       const [titleKey, messageKey, submitKey] = copy;
       const target = isSmartSwitch ? candidate : account;
       const name = target?.label || pickDisplayEmail(target) || t('unnamedAccount');
+      const mem = formatMemorySize(Number(state.data?.memoryUsage?.totalMb) || 0);
       title.textContent = t(titleKey);
       const msg = document.createElement('p');
       msg.id = 'confirm-dialog-message';
       msg.className = 'confirm-dialog-msg';
+      const fallbackKey = !inPlaceSwitchEnabled()
+        ? 'confirmSmartSwitchFallbackMsg'
+        : isMemoryCapReached()
+          ? 'confirmSmartSwitchCapFallbackMsg'
+          : 'confirmSmartSwitchInPlaceFallbackMsg';
       msg.textContent = isSmartSwitch && selectionSource === 'unsnapshotted-fallback'
-        ? t('confirmSmartSwitchFallbackMsg', { name })
-        : t(messageKey, { name });
+        ? t(fallbackKey, { name, mem })
+        : t(messageKey, { name, mem });
       const row = document.createElement('div');
       row.className = 'confirm-actions';
       const removing = type === 'remove';
@@ -1163,10 +1265,7 @@
       const switchBtn = createButton(
         t('switchBtn'),
         'btn btn-pill btn-sm',
-        () => {
-          state.confirm = { type: 'switch', id: acc.id };
-          render();
-        },
+        () => openSwitchConfirmation({ type: 'switch', id: acc.id }),
         switching
       );
       switchBtn.id = `confirm-switch-${acc.id}`;
@@ -1309,16 +1408,31 @@
       state.refreshing || state.loadingState;
   }
 
+  function effectiveValue(key, fallback) {
+    if (Object.hasOwn(state.guardPatch, key)) return Boolean(state.guardPatch[key]);
+    if (state.data?.settings && Object.hasOwn(state.data.settings, key)) return Boolean(state.data.settings[key]);
+    return Boolean(fallback);
+  }
+
   function renderGuardSettings() {
     const disabled = guardSettingsDisabled();
     const settings = { ...state.data?.settings, ...state.guardPatch };
-    const autoSwitchEnabled = Boolean(settings.autoSwitchEnabled);
-    settings.autoResumeEnabled = autoSwitchEnabled && Boolean(settings.autoResumeEnabled);
+    const alertEnabled = effectiveValue('alertEnabled', true);
+    const inPlaceEnabled = effectiveValue('inPlaceSwitchEnabled', true);
+    const autoSwitchEnabled = effectiveValue('autoSwitchEnabled', false);
+
+    el('guard-threshold-row').classList.toggle('guard-row-disabled', !alertEnabled);
+    el('guard-memory-max-row').classList.toggle('guard-row-disabled', !inPlaceEnabled);
+    el('guard-dynamic-threshold-row').classList.toggle('guard-row-disabled', !autoSwitchEnabled);
     el('guard-auto-resume-row').classList.toggle('guard-row-disabled', !autoSwitchEnabled);
+
     for (const [id, key, fallback = false] of GUARD_TOGGLES) {
       const button = el(id);
-      const buttonDisabled = disabled || (key === 'autoResumeEnabled' && !autoSwitchEnabled);
-      const enabled = Boolean(settings[key] ?? fallback);
+      const requiresAutoSwitch = key === 'dynamicThresholdEnabled' || key === 'autoResumeEnabled';
+      const buttonDisabled = disabled || (requiresAutoSwitch && !autoSwitchEnabled);
+      const enabled = requiresAutoSwitch
+        ? autoSwitchEnabled && effectiveValue(key, fallback)
+        : effectiveValue(key, fallback);
       button.disabled = buttonDisabled;
       button.setAttribute('aria-checked', String(enabled));
     }
@@ -1329,13 +1443,36 @@
     if (savedOption?.value !== value) {
       savedOption?.remove();
       if (!Array.from(threshold.options).some((option) => option.value === value)) {
-        const option = new Option(`${value}%`, value);
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = `${value}%`;
         option.dataset.savedThreshold = '';
-        threshold.prepend(option);
+        threshold.appendChild(option);
       }
     }
     threshold.value = value;
-    threshold.disabled = disabled;
+    threshold.disabled = disabled || !alertEnabled;
+
+    const guardMemoryMax = el('guard-memory-max');
+    const guardMemoryCurrent = el('guard-memory-current');
+    const memoryMaxValue = String(settings.memoryMaxMb ?? 4096);
+    const savedMemoryMaxOption = guardMemoryMax.querySelector('[data-saved-memory-max]');
+    if (savedMemoryMaxOption?.value !== memoryMaxValue) {
+      savedMemoryMaxOption?.remove();
+      if (!Array.from(guardMemoryMax.options).some((option) => option.value === memoryMaxValue)) {
+        const option = document.createElement('option');
+        option.value = memoryMaxValue;
+        option.textContent = formatMemorySize(Number(memoryMaxValue));
+        option.dataset.savedMemoryMax = '';
+        guardMemoryMax.appendChild(option);
+      }
+    }
+    guardMemoryMax.value = memoryMaxValue;
+    guardMemoryMax.disabled = disabled || !inPlaceEnabled;
+    const totalUsageMb = Number(state.data?.memoryUsage?.totalMb) || 0;
+    guardMemoryCurrent.textContent = inPlaceEnabled && totalUsageMb > 0
+      ? formatMemorySize(totalUsageMb)
+      : '';
     renderUpdateRow(state.data);
   }
 
@@ -1449,6 +1586,28 @@
     el('logs-view').textContent = logs.length ? logs.join('\n') : t('noLogs');
   }
 
+  function scheduleSwitchStateRefresh() {
+    if (!state.data?.switching) {
+      if (switchStateTimer !== null) {
+        if (typeof clearTimeout === 'function') clearTimeout(switchStateTimer);
+        else window.clearTimeout?.(switchStateTimer);
+        switchStateTimer = null;
+      }
+    } else if (switchStateTimer === null) {
+      const schedule = typeof setTimeout === 'function' ? setTimeout : window.setTimeout;
+      if (typeof schedule === 'function') {
+        switchStateTimer = schedule(() => {
+          switchStateTimer = null;
+          if (state.loadingState || state.refreshing || state.busy) {
+            scheduleSwitchStateRefresh();
+          } else if (state.data?.switching) {
+            void refreshState(true, { reportErrors: false });
+          }
+        }, document.hidden ? 12_000 : 6_000);
+      }
+    }
+  }
+
   function render() {
     applyStaticText();
     renderHeaderAndUnsavedBanner(state.data);
@@ -1457,18 +1616,19 @@
     renderLogs(state.data);
     renderConfirmDialog(state.data);
     el('footer-note').textContent = state.data?.vaultKeySource === 'keyring' ? t('footerNoteKeyring') : t('footerNote');
+    scheduleSwitchStateRefresh();
   }
 
-  async function refreshState(silent = false) {
+  async function refreshState(silent = false, { reportErrors = true } = {}) {
     state.loadingState = true;
     applyStaticText();
     renderGuardSettings();
     try {
-      const data = await apiPost('/api/state');
+      const data = await apiPost('/api/state', { forceMemoryRefresh: false });
       state.data = data;
       if (!silent) showNotice('');
     } catch (err) {
-      showNotice(err.message || t('errReadState'), 'err');
+      if (reportErrors) showNotice(err.message || t('errReadState'), 'err');
     } finally {
       state.loadingState = false;
       render();
@@ -1477,8 +1637,11 @@
 
   async function saveGuardSetting(key, value) {
     if (guardSettingsDisabled()) return;
-    const effectiveAutoSwitchEnabled = state.guardPatch.autoSwitchEnabled ?? state.data.settings.autoSwitchEnabled;
-    if (key === 'autoResumeEnabled' && value === true && !effectiveAutoSwitchEnabled) return;
+    if ((key === 'dynamicThresholdEnabled' || key === 'autoResumeEnabled') && !effectiveValue('autoSwitchEnabled', false)) {
+      return;
+    }
+    if (key === 'thresholdPercent' && !effectiveValue('alertEnabled', true)) return;
+    if (key === 'memoryMaxMb' && !effectiveValue('inPlaceSwitchEnabled', true)) return;
     if (Object.hasOwn(state.guardPatch, key)) {
       renderGuardSettings();
       return;
@@ -1508,7 +1671,7 @@
       } finally {
         if (data?.settings) {
           const { settings, logs, quotaAlert } = data;
-          state.data = { ...state.data, settings, logs, quotaAlert };
+          state.data = { ...state.data, settings, logs, quotaAlert, memoryUsage: data.memoryUsage ?? state.data?.memoryUsage };
           renderLogs(state.data);
         }
         for (const field of Object.keys(patch)) {
@@ -1679,7 +1842,7 @@
     renderGuardSettings();
     const startedAt = Date.now();
     try {
-      const data = await apiPost('/api/state');
+      const data = await apiPost('/api/state', { forceMemoryRefresh: true });
       state.data = data;
       render();
       await Promise.allSettled(
@@ -1734,7 +1897,11 @@
         state.data = { ...(state.data || {}), switching: true };
       }
       state.confirm = null;
-      if (confirmTarget.type === 'new-login' && res?.switching) {
+      if (confirmTarget.type === 'new-login' && res?.switching && res?.memoryCapReached && res?.message) {
+        showNotice(res.message, 'ok');
+      } else if (confirmTarget.type === 'new-login' && res?.switching && res?.inPlaceSwitch) {
+        showNotice(res.message || t('noticeNewLoginInPlace'), 'ok');
+      } else if (confirmTarget.type === 'new-login' && res?.switching) {
         showNotice(t('noticeNewLoginRestarting'), 'ok');
       } else if (res?.switching && res.message) {
         showNotice(res.message, 'ok');
@@ -1764,13 +1931,12 @@
       const res = await apiPost('/api/accounts/best');
       if (res.ok && res.candidate) {
         if (!state.confirm && !state.busy && !state.data?.switching) {
-          state.confirm = {
+          openSwitchConfirmation({
             type: 'smart-switch',
             id: res.candidate.id,
             candidate: res.candidate,
             selectionSource: res.selectionSource,
-          };
-          render();
+          });
         }
       } else {
         const message = res.code === 'NO_HEALTHY_BACKUP_ACCOUNT'
@@ -1882,8 +2048,7 @@
     });
 
     el('add-account-btn').addEventListener('click', () => {
-      state.confirm = { type: 'new-login' };
-      render();
+      openSwitchConfirmation({ type: 'new-login' });
     });
     el('smart-switch-btn').addEventListener('click', () => void selectSmartSwitch());
 
@@ -1894,6 +2059,10 @@
     for (const [id, key] of GUARD_TOGGLES) {
       const button = el(id);
       button.addEventListener('click', async () => {
+        if (button.disabled) return;
+        if ((key === 'dynamicThresholdEnabled' || key === 'autoResumeEnabled') && !effectiveValue('autoSwitchEnabled', false)) {
+          return;
+        }
         const nextValue = button.getAttribute('aria-checked') !== 'true';
         await saveGuardSetting(key, nextValue);
       });
@@ -1901,6 +2070,10 @@
     const threshold = el('guard-threshold');
     threshold.addEventListener('change', () => {
       void saveGuardSetting('thresholdPercent', Number(threshold.value));
+    });
+    const memoryMax = el('guard-memory-max');
+    memoryMax.addEventListener('change', () => {
+      void saveGuardSetting('memoryMaxMb', Number(memoryMax.value));
     });
     const updateBtn = el('guard-update-btn');
     if (updateBtn) {

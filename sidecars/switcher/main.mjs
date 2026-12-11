@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { callLsRpc, detectActiveWork } from './active-work.mjs';
+import { createMemoryMonitor, shouldForceFullRestartForMemory } from './memory-monitor.mjs';
 import { createQuotaService, deleteQuotaSnapshot, normalizeQuotaSummary } from './quota-snapshots.mjs';
 import { resolveWindowsDirs, spawnDetachedWorker } from './platform.mjs';
 import { applyPluginUpdate, checkForPluginUpdate, getCurrentPluginVersion } from './updater.mjs';
@@ -18,20 +19,24 @@ import {
   writeQuotaAlertSnapshot,
 } from './quota-guard.mjs';
 import {
+  acquireSwitchLock,
   appendSwitchLog,
   captureCurrentAccount,
   ensureSecureDir,
   getVaultKeySource,
+  isSwitchLockActive,
   listPublicAccounts,
   maskEmail,
   normalizeEmail,
   prepareSwitchJob,
   readActiveToken,
   readRecentLogs,
+  releaseSwitchLock,
   removeAccount,
   renameAccount,
   resolvePaths,
   sanitizeActiveState,
+  SWITCH_JOB_LOCK_TTL_MS,
   syncActiveAccountTier,
 } from './vault.mjs';
 
@@ -165,13 +170,14 @@ export async function createApp(options = {}) {
   const tokenStoreOpts = options.tokenStoreOpts;
   const callLsRpcFn = options.callLsRpc || callLsRpc;
   const quotaService = options.quotaService || createQuotaService({ paths, env, callLsRpcFn });
+  const memoryMonitor = options.memoryMonitor || createMemoryMonitor({ env, measureFn: options.measureMemoryFn });
   const getUserStatus = options.getUserStatus || (() => fetchLsUserStatus(env, callLsRpcFn));
   let stateIdentity = null;
   const checkActiveWork = options.detectActiveWork || (() => detectActiveWork(env));
   const spawnWorker =
     options.spawnWorker ||
-    ((jobPath, dataDir = paths.dataDir) =>
-      spawnDetachedWorker(WORKER_SCRIPT, jobPath, env, undefined, { dataDir, useKeyring: paths.useKeyring }));
+    ((jobPath, dataDir, workerEnv) =>
+      spawnDetachedWorker(WORKER_SCRIPT, jobPath, workerEnv, undefined, { dataDir, useKeyring: paths.useKeyring }));
   const readLimit = createRateLimiter(options.readLimit ?? 60, 60_000);
   const writeLimit = createRateLimiter(options.writeLimit ?? 10, 60_000);
   const settingsLimit = createRateLimiter(options.settingsLimit ?? 25, 60_000);
@@ -188,10 +194,8 @@ export async function createApp(options = {}) {
   const applyUpdateFn = options.applyUpdateFn || ((targetTag) => applyPluginUpdate({ pluginRoot, targetTag }));
   let updateInProgress = false;
   const usageLimit = createRateLimiter(options.usageLimit ?? options.remoteLimit ?? 30, 60_000);
-  const switchLockMs = options.switchLockMs ?? 15_000;
-  const minTriggerIntervalMs = options.triggerMinIntervalMs ?? 90_000;
+  const minTriggerIntervalMs = options.triggerMinIntervalMs ?? 55_000;
   const sessionThresholdState = { key: '', thresholds: null };
-  let switchInProgress = false;
   let pendingRefresh = Promise.resolve();
   let triggerWatcher = null;
   let triggerDebounce = null;
@@ -240,9 +244,47 @@ export async function createApp(options = {}) {
     return null;
   }
 
-  async function buildStatePayload({ revealEmails = false } = {}) {
+  function formatGbText(mb) {
+    const gb = (Math.max(0, Math.round(Number(mb) || 0)) / 1024).toFixed(1);
+    return `${gb.endsWith('.0') ? gb.slice(0, -2) : gb} GB`;
+  }
+
+  function persistQuotaAlertFromSummary({ settings, lsUser, accounts, activeAccount, summary, activeEmail }) {
+    if (!summary?.groups?.length) return readQuotaAlertSnapshot(paths);
+    const activeAccountId = activeAccount?.id || '';
+    const effectiveDynamic = Boolean(settings.autoSwitchEnabled && settings.dynamicThresholdEnabled);
+    const key = JSON.stringify([activeAccountId || activeEmail, settings.thresholdPercent, effectiveDynamic]);
+    if (sessionThresholdState.key !== key) {
+      sessionThresholdState.key = key;
+      sessionThresholdState.thresholds = computeSessionThresholds(settings.thresholdPercent, {
+        dynamicEnabled: effectiveDynamic,
+      });
+    }
+    const alert = evaluateQuotaAlert(summary, settings, { sessionThresholds: sessionThresholdState.thresholds });
+    let bestCandidate = null;
+    if (alert.triggered) {
+      const usageById = quotaService.buildProjectedUsageMap(accounts, { activeAccountId, activeUsage: summary });
+      bestCandidate = pickBestBackupAccount(accounts, usageById, {
+        activeAccountId, activeEmail, thresholdPercent: settings.thresholdPercent,
+      });
+    }
+    return writeQuotaAlertSnapshot(paths, {
+      activeAccountId,
+      activeMaskedEmail: maskEmail(activeEmail),
+      activeTierName: lsUser.tierName || activeAccount?.tierName || '',
+      ...alert,
+      settings,
+      bestCandidate,
+    });
+  }
+
+  async function buildStatePayload({ revealEmails = false, forceMemoryRefresh = false } = {}) {
     const active = readActiveToken(paths, env, tokenStoreOpts);
-    const lsUser = await getUserStatus();
+    const settings = loadGuardSettings(paths);
+    const [lsUser, memoryUsage] = await Promise.all([
+      getUserStatus(),
+      settings.inPlaceSwitchEnabled ? memoryMonitor.sample({ forceRefresh: forceMemoryRefresh }).catch(() => null) : null,
+    ]);
     const effectiveActiveEmail = normalizeEmail((lsUser.lsConnected ? lsUser.email : '') || active.email);
     const activeTierName = lsUser.lsConnected ? lsUser.tierName : '';
     if (lsUser.lsConnected && lsUser.email && activeTierName) {
@@ -259,38 +301,33 @@ export async function createApp(options = {}) {
       activeEmail: effectiveActiveEmail,
       activeTierName,
     };
+    let logs = [];
+    try { logs = readRecentLogs(paths, 30); } catch {}
     return {
       ok: true,
       active: sanitizeActiveState(active, lsUser, { revealEmail: revealEmails }),
       accounts,
       vaultKeySource: getVaultKeySource(paths, env),
-      logs: readRecentLogs(paths, 30),
-      settings: loadGuardSettings(paths),
+      logs,
+      settings,
+      memoryUsage,
       pluginVersion: runningPluginVersion,
       quotaAlert: readQuotaAlertSnapshot(paths),
-      switching: switchInProgress,
+      switching: isSwitchLockActive(paths),
     };
   }
 
   function refreshQuotaAlertSnapshot({ forceRefresh = false, syncSource = 'manual' } = {}) {
     pendingRefresh = pendingRefresh.then(async () => {
+      const settings = loadGuardSettings(paths);
+      if (syncSource === 'hook_trigger' && !settings.alertEnabled) return readQuotaAlertSnapshot(paths);
       const lsUser = await getUserStatus();
       if (!lsUser.lsConnected) return readQuotaAlertSnapshot(paths);
       const activeEmail = normalizeEmail(lsUser.email) || readActiveToken(paths, env, tokenStoreOpts).email;
       const accounts = listPublicAccounts(paths, activeEmail, { activeTierName: lsUser.tierName, env });
       const activeAccount = accounts.find((acc) => acc.isActive);
-      const activeAccountId = activeAccount?.id || '';
-      const settings = loadGuardSettings(paths);
-      const activeAccountKey = activeAccountId || activeEmail;
-      const key = JSON.stringify([activeAccountKey, settings.thresholdPercent, settings.dynamicThresholdEnabled]);
-      if (sessionThresholdState.key !== key) {
-        sessionThresholdState.key = key;
-        sessionThresholdState.thresholds = computeSessionThresholds(settings.thresholdPercent, {
-          dynamicEnabled: settings.dynamicThresholdEnabled,
-        });
-      }
-
       let summary;
+      const activeAccountId = activeAccount?.id || '';
       if (activeAccount) {
         const live = await quotaService.fetchActiveQuota({
           accountId: activeAccountId, tierName: activeAccount.tierName, forceRefresh, syncSource,
@@ -302,24 +339,7 @@ export async function createApp(options = {}) {
         });
         summary = normalizeQuotaSummary(raw);
       }
-      if (!summary?.groups.length) return readQuotaAlertSnapshot(paths);
-
-      const alert = evaluateQuotaAlert(summary, settings, { sessionThresholds: sessionThresholdState.thresholds });
-      let bestCandidate = null;
-      if (alert.triggered) {
-        const usageById = quotaService.buildProjectedUsageMap(accounts, { activeAccountId, activeUsage: summary });
-        bestCandidate = pickBestBackupAccount(accounts, usageById, {
-          activeAccountId, activeEmail, thresholdPercent: settings.thresholdPercent,
-        });
-      }
-      return writeQuotaAlertSnapshot(paths, {
-        activeAccountId,
-        activeMaskedEmail: maskEmail(activeEmail),
-        activeTierName: lsUser.tierName || activeAccount?.tierName || '',
-        ...alert,
-        settings,
-        bestCandidate,
-      });
+      return persistQuotaAlertFromSummary({ settings, lsUser, accounts, activeAccount, summary, activeEmail });
     }).catch(() => {
       console.error('[switcher] quota alert refresh failed');
       return readQuotaAlertSnapshot(paths);
@@ -363,7 +383,10 @@ export async function createApp(options = {}) {
       const blocked = requireSecurityGate(readLimit);
       if (blocked) return blocked;
       try {
-        return jsonResponse(await buildStatePayload({ revealEmails: Boolean(data?.revealEmails) }));
+        return jsonResponse(await buildStatePayload({
+          revealEmails: Boolean(data?.revealEmails),
+          forceMemoryRefresh: Boolean(data?.forceMemoryRefresh),
+        }));
       } catch (err) {
         const mapped = mapError(err);
         return jsonResponse({ error: mapped.error }, mapped.status);
@@ -500,6 +523,18 @@ export async function createApp(options = {}) {
           lsConnected: Boolean(lsUser?.lsConnected),
           forceRefresh: Boolean(data?.forceRefresh),
         });
+        if (result?.source === 'live' && lsUser?.lsConnected && result?.usage?.groups?.length) {
+          try {
+            const settings = loadGuardSettings(paths);
+            const accounts = listPublicAccounts(paths, effectiveActiveEmail, { activeTierName: lsUser.tierName, env });
+            const activeAccount = accounts.find((acc) => acc.isActive);
+            if (activeAccount && activeAccount.id === data?.id) {
+              persistQuotaAlertFromSummary({ settings, lsUser, accounts, activeAccount, summary: result.usage, activeEmail: effectiveActiveEmail });
+            }
+          } catch {
+            // Alert persistence is best-effort.
+          }
+        }
         return jsonResponse({ ok: true, ...result });
       } catch (err) {
         const mapped = mapError(err);
@@ -549,21 +584,23 @@ export async function createApp(options = {}) {
     'POST'
   );
 
-  async function triggerSwitch(mode, accountId, { force = false } = {}) {
+  async function triggerSwitch(mode, accountId, forceValue) {
     const blocked = requireSecurityGate(writeLimit);
     if (blocked) return blocked;
-    if (switchInProgress) {
-      return jsonResponse(
-        { error: mode === 'restart' ? '正在执行重启或切号流程，请等待窗口重启完成。' : '正在执行切号流程，请等待窗口重启完成。' },
-        409
-      );
-    }
-    switchInProgress = true;
+    const force = forceValue === true || forceValue === 'true';
+    const conflict = () => jsonResponse({
+      code: 'SWITCH_IN_PROGRESS',
+      error: mode === 'restart' ? '正在执行重启或切号流程，请等待窗口重启完成。' : '正在执行切号流程，请等待窗口重启完成。',
+    }, 409);
+    let lockToken;
+    let dispatched = false;
     try {
+      const lock = acquireSwitchLock(paths, { owner: 'sidecar', ttlMs: SWITCH_JOB_LOCK_TTL_MS });
+      if (!lock.ok) return conflict();
+      lockToken = lock.token;
       if (!force) {
         const activeWork = await checkActiveWork();
         if (activeWork?.busy) {
-          switchInProgress = false;
           return jsonResponse(
             {
               ok: false,
@@ -595,6 +632,15 @@ export async function createApp(options = {}) {
         }
       }
       const settings = loadGuardSettings(paths);
+      let inPlaceSwitch = false;
+      let memoryCapReached = false;
+      let memSample = null;
+      if (mode !== 'restart' && settings.inPlaceSwitchEnabled) {
+        memSample = await memoryMonitor.sample({ maxAgeMs: 5_000 }).catch(() => null);
+        memoryCapReached = shouldForceFullRestartForMemory(memSample, settings);
+        inPlaceSwitch = !memoryCapReached;
+        if (memoryCapReached) appendSwitchLog(paths, `MEMORY_CAP_FALLBACK totalMb=${memSample.totalMb} maxMb=${settings.memoryMaxMb}`);
+      }
       const winDirs = resolveWindowsDirs(env);
       const jobContext = {
         ...(winDirs.appData ? { appData: winDirs.appData } : {}),
@@ -609,6 +655,8 @@ export async function createApp(options = {}) {
       };
       const job = prepareSwitchJob(paths, {
         mode,
+        inPlaceSwitch,
+        memoryMaxMb: settings.memoryMaxMb,
         accountId,
         fallbackEmail: lsUser.email,
         env,
@@ -617,35 +665,44 @@ export async function createApp(options = {}) {
         syncOnboarding: Boolean(settings.skipOnboardingPrompt),
         relaunchPauseMs: mode === 'restart' ? 0 : computeNaturalPauseMs({ enabled: settings.naturalPauseEnabled }),
       });
-      await spawnWorker(job.jobPath, paths.dataDir);
+      await spawnWorker(job.jobPath, paths.dataDir, { ...env, SWITCHER_SWITCH_LOCK_TOKEN: lockToken });
+      dispatched = true;
       stateIdentity = null;
       quotaService.invalidateCache();
-      const timer = setTimeout(() => {
-        switchInProgress = false;
-      }, switchLockMs);
-      timer.unref?.();
 
+      let message = '正在重启 Antigravity 以应用插件更新，\n窗口将在数秒后自动重开…';
+      if (mode === 'switch') {
+        message = inPlaceSwitch
+          ? `正在免重启切换到 ${job.targetMaskedEmail}，\n界面将在数秒后自动刷新…`
+          : memoryCapReached
+            ? `当前内存占用（约 ${formatGbText(memSample.totalMb)}）已达上限，\n正在完整重启应用并切换到 ${job.targetMaskedEmail}…`
+            : `正在关闭桌面应用并切换到 ${job.targetMaskedEmail}，\n窗口将在数秒后自动重开…`;
+      } else if (mode === 'new-login') {
+        message = inPlaceSwitch
+          ? '已备份当前账号，正在免重启重置后端以进入官方 Google 登录…'
+          : memoryCapReached
+            ? `当前内存占用（约 ${formatGbText(memSample.totalMb)}）已达上限，已备份当前账号并正在完整重启以进入官方 Google 登录…`
+            : '已备份当前账号，正在重启以进入官方 Google 登录…';
+      }
       return jsonResponse({
         ok: true,
         switching: true,
+        inPlaceSwitch,
+        memoryCapReached,
         targetMaskedEmail: job.targetMaskedEmail,
-        message:
-          mode === 'switch'
-            ? `正在关闭桌面应用并切换到 ${job.targetMaskedEmail}，\n窗口将在数秒后自动重开…`
-            : mode === 'restart'
-              ? '正在重启 Antigravity 以应用插件更新，\n窗口将在数秒后自动重开…'
-              : '已备份当前账号，正在重启以进入官方 Google 登录…',
+        message,
       });
     } catch (err) {
-      switchInProgress = false;
       const mapped = mapError(err);
       return jsonResponse({ error: mapped.error }, mapped.status);
+    } finally {
+      if (!dispatched) releaseSwitchLock(paths, lockToken);
     }
   }
 
-  app.api('/api/accounts/switch', (data) => triggerSwitch('switch', data?.id, { force: Boolean(data?.force) }), 'POST');
-  app.api('/api/accounts/new-login', (data) => triggerSwitch('new-login', '', { force: Boolean(data?.force) }), 'POST');
-  app.api('/api/app/restart', (data) => triggerSwitch('restart', '', { force: Boolean(data?.force) }), 'POST');
+  app.api('/api/accounts/switch', (data) => triggerSwitch('switch', data?.id, data?.force), 'POST');
+  app.api('/api/accounts/new-login', (data) => triggerSwitch('new-login', '', data?.force), 'POST');
+  app.api('/api/app/restart', (data) => triggerSwitch('restart', '', data?.force), 'POST');
 
   app.api(
     '/api/update/check',
@@ -703,7 +760,8 @@ export async function createApp(options = {}) {
       if (blocked) return blocked;
       try {
         const nextSettings = saveGuardSettings(paths, data && typeof data === 'object' ? data : {});
-        await refreshQuotaAlertSnapshot({ forceRefresh: false });
+        if (!nextSettings.inPlaceSwitchEnabled) memoryMonitor.invalidate?.();
+        await refreshQuotaAlertSnapshot({ syncSource: 'settings' });
         const state = await buildStatePayload({ revealEmails: Boolean(data?.revealEmails) });
         return jsonResponse({
           ...state,

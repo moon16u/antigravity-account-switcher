@@ -6,6 +6,31 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.0] - 2026-12-12
+
+### 新增
+
+- **「免重启切号」与「内存占用上限」自动回退**（`sidecars/switcher/switcher-worker.mjs`、`memory-monitor.mjs`、`quota-guard.mjs`、`main.mjs`、`scripts/mcp-server.mjs`）：
+  - 默认开启「**免重启切号**」（`inPlaceSwitchEnabled: true`）：切号与「`+ 添加账号`」无需关闭 Antigravity 桌面窗口——先通过本地 `AuthLogout` 清理旧会话并执行自然停顿，写入新凭证后仅原地重载本地 `language_server`（优先调用 `Restart`，不支持时优雅回退 `Exit` 与进程信号，由宿主自动将当前窗口切至新端口）；若宿主触发高频重启上限或后端未能拉起，自动无损回退为完整重启。
+  - 新增纯按需采样的跨平台「**内存占用上限**」（`memoryMaxMb`，默认 `4 GB`，可选 `2 GB – 16 GB`，`sidecars/switcher/memory-monitor.mjs`：Windows `tasklist` + WSL2 `/proc` 联合汇总、macOS `ps`、Linux `/proc`，内置 `30 秒` 缓存与并发去重，零后台轮询，并在设置行实时显示当前占用）：开启「免重启切号」后，一旦切号时总内存达到上限（含 MCP 等待本轮对话结束后的二次复核），自动回退为完整重启以释放累积的渲染与 WebView 内存。
+  - 加固新后端实例识别：改为通过 `daemon/hub_<port>.json` 文件快照指纹（`snapshotDaemonHubKeys`）结合 Linux `/proc/<pid>/stat` 启动时间校验新老进程，同时兼容「Electron 原地重拉复用同一会话 `ANTIGRAVITY_SERVER_CSRF_TOKEN`」与「操作系统回收复用历史陈旧 `hub_*.json` 中的旧 PID」，并在检测到新 Hub 进程后单独留出账号状态水合窗口。
+
+### 优化
+
+- **重排「高级设置」层级与三组父子联动**（`sidecars/switcher/public/`、`quota-guard.mjs`）：
+  - 将 12 项高级设置按使用逻辑重新归组（保持齐左无缩进）：顶部依次为「监控 Gemini 周额度」「监控 Gemini 5 小时额度」，其下为「低额度实时提醒」→「**低额度提醒阈值**」（由原「触发阈值」更名，关闭提醒时自动置灰）、「免重启切号」→「**内存占用上限**」（关闭免重启时置灰）、常规切号辅助项，以及「Agent 自主切号」→「**动态阈值区间**」与「**切号后自动续跑**」。
+  - 将「动态阈值区间」改为与「Agent 自主切号」联动：未开启自主切号时，手动提醒严格按所选「低额度提醒阈值」触发，同时保留 `settings.json` 中原有的动态区间开关偏好；精简气泡说明文案，去除「内存占用上限」「切号自然停顿」「动态阈值区间」等纯本地辅助项上的冗余风险前缀。
+- **跨进程原子切号锁**（`vault.mjs`、`main.mjs`、`mcp-server.mjs`、`switcher-worker.mjs`）：新增带令牌移交与死进程自动回收的 `switch.lock`，防止侧栏 UI 与 MCP `switch_account` 并发触发切号竞态。
+
+### 修复
+
+- **修复 Antigravity 2.38.0 / 2.39.0 下 `PreInvocation` 低额度提醒被宿主吞没的问题**（`scripts/quota-hook.mjs`）：移除 `HookSystemMessage` 中的 `metadata` 字段，避开新版 `language_server` 在 `proto_utils.go`（`ScrubInternalFields`）处理 `map<string, string>` 时的类型 panic，恢复会话内实时软/硬低额度预警注入。
+- **实时用量查看同步刷新本地预警快照**（`sidecars/switcher/main.mjs`）：在侧栏查看当前活跃账号实时用量（`POST /api/accounts/usage`）时，零额外 RPC 同步更新 `quota-alert.json`，并将触发文件刷新节流从 `90 秒` 收紧至 `55 秒` 以对齐 `PostInvocation` 的 `60 秒` 节拍。
+
+### 文档与测试
+
+- **刷新中英文 README 截图与扩充全隔离测试**：重拍全部 6 张中英文高清界面截图；新增 `sidecars/switcher/test/in-place-and-memory.test.mjs` 并更新 `.github/workflows/ci.yml`，全量单元与集成测试扩充至 **138 项**。
+
 ## [0.7.3] - 2026-12-04
 
 ### 安全加固

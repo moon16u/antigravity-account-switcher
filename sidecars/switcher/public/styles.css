@@ -1348,8 +1348,14 @@ summary:focus-visible {
   transition: border-color 150ms var(--sw-ease), background 150ms var(--sw-ease);
 }
 
-.guard-select:hover {
+.guard-select:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--sw-fg) 22%, transparent);
+}
+
+.guard-select:disabled,
+.guard-row-disabled .guard-select {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 .guard-select option {

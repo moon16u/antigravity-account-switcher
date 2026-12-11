@@ -28,6 +28,7 @@ Use the bundled MCP server tools (`antigravity-account-switcher_switcher`):
 
 1. **Inspect status & saved accounts**:
    - Call `get_switcher_status` or `list_accounts` to view masked accounts, the current active account, and guard settings.
+   - `get_switcher_status` returns current `memoryUsage` while **Switch Without Restart** (`inPlaceSwitchEnabled`) is enabled. A switch reloads `language_server` while keeping the desktop window open; when total memory reaches the **Memory Usage Cap** (`memoryMaxMb`), switching automatically falls back to a full Antigravity restart.
    - Never look for, print, or handle raw OAuth token files directly.
 
 2. **Check quota (local-first, v0.4.0)**:
@@ -46,9 +47,10 @@ Use the bundled MCP server tools (`antigravity-account-switcher_switcher`):
      - `accountId`, or `pickBest: true` to select the healthiest backup from local snapshots/reset projection (falls back to the least-recently-used unsnapshotted backup on first use).
      - `conversationId` (always pass the current conversation ID when available so active-work detection excludes this conversation and optional auto-resume can wake it after restart).
      - `reason` (short summary).
+   - With **In-Place Switch (Keep Window)** enabled (the default), the worker reloads the local `language_server` while the desktop window stays open. If the backend cannot be reloaded or fails to respawn, the worker automatically relaunches the desktop. Turning the setting off selects a full desktop restart.
    - Guard settings are respected automatically, including opt-in onboarding-modal sync and the natural relaunch pause.
    - **Active-work guardrail**: If `switch_account` reports `ACTIVE_WORK_RUNNING` (other running chats, background tasks, or terminals), inform the user and wait for explicit confirmation before forcing.
-   - Immediately after `switch_account` succeeds, output a brief closing summary and end the current turn (no further tool calls), allowing `switcher-worker` to detect that this turn finished cleanly and restart Antigravity immediately. After restart, wait until MCP tools are ready before waking a new turn. Auto-resume only applies when **Auto-Resume After Switch** is enabled (which requires **Agent Autonomous Switch** to be ON).
+   - Immediately after `switch_account` succeeds, output a brief closing summary and end the current turn (no further tool calls), allowing `switcher-worker` to detect that this turn finished cleanly and switch accounts. After the switch, wait until MCP tools are ready before waking a new turn. Auto-resume only applies when **Auto-Resume After Switch** is enabled (which requires **Agent Autonomous Switch** to be ON).
 
 5. **Add a new account (native sign-in)**:
-   - Tell the user to use **"+ Add Account"** in the Account Switcher sidebar. That backs up the current account and restarts Antigravity into the official Google sign-in flow. Do not ask for passwords, OAuth codes, or token files.
+   - Tell the user to use **"+ Add Account"** in the Account Switcher sidebar. That backs up the current account and opens official Google sign-in using the selected switch mode. Do not ask for passwords, OAuth codes, or token files.

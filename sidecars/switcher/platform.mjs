@@ -132,7 +132,7 @@ function normalizeWinOrWslOverride(rawPath) {
 /**
  * Resolves %APPDATA%, %LOCALAPPDATA%, and System32 paths dynamically on win32 or WSL.
  */
-export function resolveWindowsDirs(env = process.env, runtime = detectRuntime(env)) {
+export function resolveWindowsDirs(env = process.env, runtime = detectRuntime(env), { allowCmdFallback = true } = {}) {
   if (runtime === 'win32') {
     const userProfile =
       env?.USERPROFILE ||
@@ -182,7 +182,7 @@ export function resolveWindowsDirs(env = process.env, runtime = detectRuntime(en
     }
   }
 
-  if ((!appDataWsl || !localAppDataWsl) && existsSync(`${WSL_SYSTEM32}/cmd.exe`)) {
+  if (allowCmdFallback && (!appDataWsl || !localAppDataWsl) && existsSync(`${WSL_SYSTEM32}/cmd.exe`)) {
     try {
       const out = execFileSync(`${WSL_SYSTEM32}/cmd.exe`, ['/c', 'echo', '%APPDATA%|%LOCALAPPDATA%'], {
         encoding: 'utf8',
@@ -376,6 +376,20 @@ export function resolveLanguageServerCandidates(env = process.env, runtime = det
   return out;
 }
 
+function waitForWorkerLaunch(child, waitForLauncherExit = false) {
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    if (waitForLauncherExit) {
+      child.once('exit', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error('WORKER_LAUNCH_FAILED'));
+      });
+    } else {
+      child.once('spawn', resolve);
+    }
+  }).finally(() => child.unref());
+}
+
 export function spawnDetachedWorker(
   workerScript,
   jobPath,
@@ -397,11 +411,7 @@ export function spawnDetachedWorker(
       env: childEnv,
       windowsHide: true,
     });
-    child.on('error', (err) => {
-      console.error(`[switcher] detach-worker error: ${err?.message || 'unknown'}`);
-    });
-    child.unref();
-    return;
+    return waitForWorkerLaunch(child, true);
   }
 
   if ((runtime === 'wsl' || runtime === 'linux') && existsSync('/usr/bin/systemd-run')) {
@@ -412,11 +422,7 @@ export function spawnDetachedWorker(
         cwd: safeHomeCwd(),
         env: childEnv,
       });
-      child.on('error', (err) => {
-        console.error(`[switcher] systemd-run worker error: ${err?.message || 'unknown'}`);
-      });
-      child.unref();
-      return;
+      return waitForWorkerLaunch(child);
     } catch {
       // Fallback to direct detached Node spawn
     }
@@ -429,10 +435,7 @@ export function spawnDetachedWorker(
     env: childEnv,
     ...(windowsHide ? { windowsHide: true } : {}),
   });
-  child.on('error', (err) => {
-    console.error(`[switcher] worker spawn error: ${err?.message || 'unknown'}`);
-  });
-  child.unref();
+  return waitForWorkerLaunch(child);
 }
 
 export function relaunchAntigravity(env = process.env, runtime = detectRuntime(env), { capturedLinuxExe = '' } = {}) {

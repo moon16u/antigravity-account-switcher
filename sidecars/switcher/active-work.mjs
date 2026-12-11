@@ -64,7 +64,7 @@ export function isInfrastructureProcess(cmdline, { cwd = '' } = {}) {
 /**
  * Queries a local LanguageServerService unary JSON RPC over loopback HTTP/HTTPS.
  */
-export async function callLsRpc(env = process.env, method = '', { timeoutMs = 1500, body = {} } = {}) {
+export async function callLsRpc(env = process.env, method = '', { timeoutMs = 1500, body = {}, signal } = {}) {
   const addr = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
   if (!addr || !csrf || addr === 'test.invalid' || !/^[A-Za-z0-9_]+$/.test(method)) {
@@ -105,6 +105,7 @@ export async function callLsRpc(env = process.env, method = '', { timeoutMs = 15
           'Content-Length': Buffer.byteLength(payload),
         },
         timeout: timeoutMs,
+        signal,
       },
       (res) => {
         const chunks = [];

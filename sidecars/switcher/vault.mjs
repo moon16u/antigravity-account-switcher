@@ -1,5 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync,
+  readSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { getCachedVaultKeyInfo, resolveVaultKey, shouldUseVaultKeyring } from './key-store.mjs';
@@ -17,7 +20,11 @@ export { assertInsideDir, assertNotSymlink, atomicWriteFile, ensureSecureDir, sa
 export { clearVaultKeyCache } from './key-store.mjs';
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// A scheduled job can wait for an active turn, then fall back to a full restart and auto-resume.
+export const SWITCH_JOB_LOCK_TTL_MS = 180_000;
 const MAX_LOG_BYTES = 256 * 1024;
+const MAX_SWITCH_LOCK_BYTES = 4096;
+const MAX_SWITCH_LOCK_AGE_MS = 10 * 60_000;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export function readSafeJsonFile(filePath, maxBytes) {
@@ -73,6 +80,7 @@ export function resolvePaths(env = process.env, overrides = {}) {
   const vaultPath = assertInsideDir(dataDir, join(dataDir, 'vault.enc.json'));
   const backupPath = assertInsideDir(dataDir, join(dataDir, 'last-token.enc.json'));
   const jobsDir = assertInsideDir(dataDir, join(dataDir, 'jobs'));
+  const switchLockPath = assertInsideDir(dataDir, join(dataDir, 'switch.lock'));
   const logPath = assertInsideDir(dataDir, join(dataDir, 'switch.log'));
   const settingsPath = assertInsideDir(dataDir, join(dataDir, 'settings.json'));
   const quotaAlertPath = assertInsideDir(dataDir, join(dataDir, 'quota-alert.json'));
@@ -97,6 +105,7 @@ export function resolvePaths(env = process.env, overrides = {}) {
     vaultPath,
     backupPath,
     jobsDir,
+    switchLockPath,
     logPath,
     settingsPath,
     quotaAlertPath,
@@ -105,6 +114,130 @@ export function resolvePaths(env = process.env, overrides = {}) {
     hookStatePath,
     useKeyring,
   };
+}
+
+function removeLockCleanupClaim(dir, owner) {
+  if (owner) {
+    try { unlinkSync(join(dir, owner)); } catch {}
+  }
+  // A replacement claim contains its own marker, so rmdir cannot remove it.
+  try { rmdirSync(dir); } catch {}
+}
+
+function recoverLockCleanupClaim(dir) {
+  if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+  const entries = readdirSync(dir);
+  if (!entries.length) return removeLockCleanupClaim(dir);
+  const [owner] = entries;
+  const pid = Number(/^(\d+)-[a-f0-9-]{36}$/.exec(owner)?.[1]);
+  if (entries.length !== 1 || !Number.isSafeInteger(pid) || pid <= 0) return;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if (err?.code === 'ESRCH') removeLockCleanupClaim(dir, owner);
+  }
+}
+
+function mutateSwitchLockIf(lockPath, predicate, mutate, { missingOk = false } = {}) {
+  let cleanupDir;
+  const owner = `${process.pid}-${randomUUID()}`;
+  try {
+    const before = lstatSync(lockPath, { bigint: true });
+    if (!before.isFile() || !predicate(readSafeJsonFile(lockPath, MAX_SWITCH_LOCK_BYTES), before)) return false;
+
+    // Serialize changes to this file generation. Rename cannot replace a non-empty directory.
+    const claimDir = `${lockPath}.remove-${before.ino}-${before.ctimeNs}`;
+    cleanupDir = mkdtempSync(`${lockPath}.tmp-`);
+    writeFileSync(join(cleanupDir, owner), '', { flag: 'wx', mode: 0o600 });
+    try {
+      renameSync(cleanupDir, claimDir);
+    } catch {
+      recoverLockCleanupClaim(claimDir);
+      renameSync(cleanupDir, claimDir);
+    }
+    cleanupDir = claimDir;
+    const current = lstatSync(lockPath, { bigint: true });
+    if (current.dev !== before.dev || current.ino !== before.ino || current.ctimeNs !== before.ctimeNs) return false;
+    const record = readSafeJsonFile(lockPath, MAX_SWITCH_LOCK_BYTES);
+    if (!current.isFile() || !predicate(record, current)) return false;
+    mutate(record);
+    return true;
+  } catch (err) {
+    return missingOk && err?.code === 'ENOENT';
+  } finally {
+    if (cleanupDir) removeLockCleanupClaim(cleanupDir, owner);
+  }
+}
+
+export function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    return process.kill(pid, 0);
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function isSwitchLockExpired(record, stat, ttlMs) {
+  const createdAtMs = Number.isFinite(record?.createdAtMs) ? record.createdAtMs : Number(stat.mtimeMs);
+  const ageMs = Date.now() - createdAtMs;
+  return ageMs >= MAX_SWITCH_LOCK_AGE_MS || (ageMs > ttlMs && !isPidAlive(record?.pid));
+}
+
+export function isSwitchLockActive(paths, { ttlMs = SWITCH_JOB_LOCK_TTL_MS } = {}) {
+  const lockPath = assertInsideDir(paths.dataDir, paths.switchLockPath);
+  const stat = lstatSync(lockPath, { throwIfNoEntry: false });
+  return Boolean(stat && (!stat.isFile() || !isSwitchLockExpired(readSafeJsonFile(lockPath, MAX_SWITCH_LOCK_BYTES), stat, ttlMs)));
+}
+
+export function acquireSwitchLock(paths, { ttlMs = 30_000, owner = '' } = {}) {
+  const lockPath = assertInsideDir(paths.dataDir, paths.switchLockPath);
+  ensureSecureDir(paths.dataDir);
+  const token = randomUUID();
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const record = { pid: process.pid, createdAtMs: Date.now(), owner, token };
+      writeFileSync(lockPath, JSON.stringify(record), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      return { ok: true, token };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        const existing = lstatSync(lockPath, { throwIfNoEntry: false });
+        if (existing && !existing.isFile()) return { ok: false };
+        throw err;
+      }
+    }
+    if (attempt === 0 && !mutateSwitchLockIf(
+      lockPath,
+      (record, stat) => isSwitchLockExpired(record, stat, ttlMs),
+      () => unlinkSync(lockPath),
+      { missingOk: true },
+    )) break;
+  }
+  return { ok: false };
+}
+
+export function transferSwitchLock(paths, dispatcherToken) {
+  if (typeof dispatcherToken !== 'string' || !dispatcherToken) return { ok: false };
+  const lockPath = assertInsideDir(paths.dataDir, paths.switchLockPath);
+  const token = randomUUID();
+  const transferred = mutateSwitchLockIf(lockPath, (record) => record?.token === dispatcherToken, (record) => {
+    // Rotate the token so a duplicate worker or dispatcher cannot release this lock.
+    atomicWriteFile(lockPath, JSON.stringify({ ...record, pid: process.pid, createdAtMs: Date.now(), token }), 0o600);
+  });
+  return transferred ? { ok: true, token } : { ok: false };
+}
+
+export function releaseSwitchLock(paths, token) {
+  if (typeof token !== 'string' || !token) return false;
+  const lockPath = assertInsideDir(paths.dataDir, paths.switchLockPath);
+  return mutateSwitchLockIf(lockPath, (record) => record?.token === token, () => unlinkSync(lockPath));
+}
+
+export function ownsSwitchLock(paths, token) {
+  if (typeof token !== 'string' || !token) return false;
+  const lockPath = assertInsideDir(paths.dataDir, paths.switchLockPath);
+  const record = readSafeJsonFile(lockPath, MAX_SWITCH_LOCK_BYTES);
+  return record?.token === token && record.pid === process.pid;
 }
 
 const VAULT_KEY_BACKENDS = new Set(['python', 'pwsh', 'powershell', 'security', 'secret-tool', 'win32', 'darwin', 'linux', 'wsl']);
@@ -715,6 +848,8 @@ export function prepareSwitchJob(
     context = null,
     delayMs = 0,
     syncOnboarding = false,
+    inPlaceSwitch = false,
+    memoryMaxMb = 4096,
     relaunchPauseMs = 0,
     resume = null,
     waitConversationIdle = null,
@@ -836,6 +971,7 @@ export function prepareSwitchJob(
 
   const jobId = randomUUID();
   const jobPath = assertInsideDir(paths.jobsDir, join(paths.jobsDir, `job-${jobId}.enc.json`));
+  const switchInPlace = Boolean(inPlaceSwitch && mode !== 'restart');
   const jobPayload = {
     v: 1,
     mode,
@@ -844,6 +980,8 @@ export function prepareSwitchJob(
     createdAt: nowIso,
     ...(cleanDelayMs > 0 ? { delayMs: cleanDelayMs } : {}),
     syncOnboarding: Boolean(syncOnboarding),
+    inPlaceSwitch: switchInPlace,
+    ...(switchInPlace ? { memoryMaxMb } : {}),
     ...(cleanRelaunchPauseMs > 0 ? { relaunchPauseMs: cleanRelaunchPauseMs } : {}),
     ...(cleanResume ? { resume: cleanResume } : {}),
     ...(cleanWaitConversationIdle ? { waitConversationIdle: cleanWaitConversationIdle } : {}),

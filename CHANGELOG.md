@@ -6,6 +6,31 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-12
+
+### Added
+
+- **`Switch Without Restart` & automatic `Memory Usage Cap` fallback** (`sidecars/switcher/switcher-worker.mjs`, `memory-monitor.mjs`, `quota-guard.mjs`, `main.mjs`, `scripts/mcp-server.mjs`):
+  - **`Switch Without Restart`** (`inPlaceSwitchEnabled: true`, on by default): switches accounts and prepares **`+ Add Account`** native sign-in without closing the Antigravity desktop app — signs out cleanly via local `AuthLogout`, applies the natural pause, updates credentials, and reloads only the local `language_server` backend (preferring `Restart` with graceful `Exit` and signal fallback while existing windows re-navigate to the new dynamic port). Automatically falls back to a full desktop restart if the backend cannot be reloaded or hits Electron's crash-restart cap.
+  - **Passive cross-platform `Memory Usage Cap`** (`memoryMaxMb`, default `4 GB`, selectable `2 GB – 16 GB`, `sidecars/switcher/memory-monitor.mjs`): samples total Antigravity memory on demand with zero background polling (Windows `tasklist` + WSL2 `/proc`, macOS `ps`, Linux `/proc`, `30s` TTL + single-flight deduplication, displayed live next to the setting). When total memory reaches the cap at switch time (including a second check right after MCP turn-idle wait), switching automatically falls back to a full desktop restart to release accumulated renderer/webview memory.
+  - **Resilient respawned-Hub discovery**: tracks `daemon/hub_<port>.json` file fingerprints (`snapshotDaemonHubKeys`) alongside Linux `/proc/<pid>/stat` start-time identity so in-place restarts that reuse Electron's session `ANTIGRAVITY_SERVER_CSRF_TOKEN` and OS-recycled PIDs from stale historical `hub_*.json` files both verify cleanly, with a dedicated post-spawn account-hydration window.
+
+### Changed
+
+- **Reorganized `Advanced Settings` & parent-child linkages** (`sidecars/switcher/public/`, `quota-guard.mjs`):
+  - Reordered all 12 flat, flush-left settings rows into clear logical groups: **Watch Gemini Weekly Quota** and **Watch Gemini 5-Hour Quota** at the top, followed by **Live Low-Quota Alerts** → **Low-Quota Alert Threshold** (renamed from *Alert Threshold*, dimmed when alerts are off), **Switch Without Restart** → **Memory Usage Cap** (dimmed when Switch Without Restart is off), general switch helpers, and **Agent Autonomous Switch** → **Dynamic Threshold Range** & **Auto-Resume After Switch**.
+  - Coupled **Dynamic Threshold Range** to **Agent Autonomous Switch** so manual-only alerts trigger at your exact **Low-Quota Alert Threshold** when autonomous switching is off (preserving your saved `dynamicThresholdEnabled` preference), and removed redundant risk prefixes from purely local anti-fingerprinting and memory-hygiene helpers (**Memory Usage Cap**, **Natural Relaunch Pause**, **Dynamic Threshold Range**).
+- **Cross-process atomic `switch.lock`** (`vault.mjs`, `main.mjs`, `mcp-server.mjs`, `switcher-worker.mjs`): coordinates UI and MCP switches across processes with lock-token handoff to the detached worker and automatic stale-PID recovery.
+
+### Fixed
+
+- **Fixed `PreInvocation` low-quota alert panic on Antigravity 2.38.0 / 2.39.0** (`scripts/quota-hook.mjs`): omitted `HookSystemMessage.metadata` (`map<string, string>`), avoiding an upstream `proto_utils.go` (`ScrubInternalFields`) panic that silently dropped low-quota alerts in recent Antigravity builds.
+- **Zero-extra-RPC alert sync on live usage inspection** (`sidecars/switcher/main.mjs`): inspecting the active account's live usage (`POST /api/accounts/usage`) now updates `quota-alert.json` immediately, and lowered trigger refresh throttling from `90s` to `55s` to align with `PostInvocation`'s `60s` interval.
+
+### Docs & Tests
+
+- **Refreshed bilingual README screenshots & expanded isolated tests**: regenerated all 6 English and Chinese `930px` screenshots; added `sidecars/switcher/test/in-place-and-memory.test.mjs` and updated `.github/workflows/ci.yml`, bringing the isolated test suite to **138 tests**.
+
 ## [0.7.3] - 2026-12-04
 
 ### Security
