@@ -2494,7 +2494,7 @@ test('public UI uses external assets and local quota and native account controls
   for (const [index, id] of guardSwitchIds.entries()) {
     const button = guardSwitches[index];
     const label = id === 'guard-alert-enabled' ? 'guard-alert-label' : id + '-label';
-    const checked = ['guard-in-place-switch', 'guard-natural-pause'].includes(id);
+    const checked = id === 'guard-natural-pause';
     assert.match(button, /\stype\s*=\s*(["'])button\1/i);
     assert.match(button, /\sclass\s*=\s*(["'])(?:[^"']*\s)?guard-switch(?:\s[^"']*)?\1/i);
     assert.equal(button.match(/\saria-labelledby\s*=\s*(["'])([^"']+)\1/)?.[2], label);
@@ -2506,7 +2506,8 @@ test('public UI uses external assets and local quota and native account controls
   assert.match(html, /id="guard-threshold-label">低额度提醒阈值</);
   assert.match(js, /guardThresholdLabel: '低额度提醒阈值'/);
   assert.match(js, /guardThresholdLabel: 'Low-Quota Alert Threshold'/);
-  assert.match(html, /id="guard-memory-max-row"/);
+  assert.match(html, /id="guard-in-place-switch-row"[^>]*\bhidden\b/);
+  assert.match(html, /id="guard-memory-max-row"[^>]*\bhidden\b/);
   assert.match(html, /id="guard-memory-max"/);
   assert.match(html, /id="guard-in-place-switch-label">免重启切号</);
   assert.doesNotMatch(html, /id="(?:memory-alert-banner|guard-memory-alert)"/);
@@ -2888,10 +2889,12 @@ test('guard rows stay flush-left and enforce parent-child UI and quota threshold
   await new Promise(setImmediate);
   await new Promise(setImmediate);
 
-  // Initial state: alertEnabled=true, inPlaceSwitchEnabled=true, autoSwitchEnabled=false, dynamicThresholdEnabled=true (saved)
+  // Initial state: alertEnabled=true, inPlaceSwitchAvailable=false (dormant rows hidden), autoSwitchEnabled=false, dynamicThresholdEnabled=true (saved)
   assert.equal(elements.get('guard-threshold-label').textContent, '低额度提醒阈值');
   assert.equal(elements.get('guard-threshold-row').classList.contains('guard-row-disabled'), false);
   assert.equal(elements.get('guard-threshold').disabled, false);
+  assert.equal(elements.get('guard-in-place-switch-row').classList.contains('hidden'), true);
+  assert.equal(elements.get('guard-memory-max-row').classList.contains('hidden'), true);
   assert.equal(elements.get('guard-dynamic-threshold-row').classList.contains('guard-row-disabled'), true);
   assert.equal(elements.get('guard-dynamic-threshold').disabled, true);
   assert.equal(elements.get('guard-dynamic-threshold').getAttribute('aria-checked'), 'false');

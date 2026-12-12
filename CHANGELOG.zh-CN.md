@@ -6,6 +6,16 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.1] - 2026-12-12
+
+### 变更
+
+- **适配 Antigravity `2.40.0+` Sidecar 权限收紧：默认休眠并隐藏「免重启切号」与「内存占用上限」**（`sidecars/switcher/quota-guard.mjs`、`main.mjs`、`scripts/mcp-server.mjs`、`public/`）：
+  - Antigravity `2.40.0` 起启用了 Sidecar 作用域令牌的 RPC 白名单强制校验（`principal="sidecar"`，`enforcement_enabled=true`），不再允许 Sidecar 进程调用 `AuthLogout` 等高权限登出/重载接口（且 `sandbox.allowed_rpcs` 尚未在当前宿主版本开放）。
+  - 为尊重宿主权限边界并避免用户反复撞到回退与无意义的后台内存采样，本版本新增内部特性开关 `IN_PLACE_SWITCH_FEATURE_ENABLED = false`，将「免重启切号」降级为默认关闭并在高级设置面板中隐藏「免重启切号」与「内存占用上限」两行；即使本地已升级自 `v0.8.0` 且 `settings.json` 存有 `inPlaceSwitchEnabled: true`，Sidecar 与 MCP 也会统一走稳妥的完整重启路径且零内存采样开销。
+  - 原有免重启切号、按需内存采样模块及全套回归测试均原样保留并持续受 CI 校验（全隔离测试增至 **139 项**），待未来宿主官方开放对应 Sidecar RPC 声明能力后再按需重新启用。
+  - 同步刷新中英文 README 文档与 6 张高清界面截图（`v0.8.1`）。
+
 ## [0.8.0] - 2026-12-12
 
 ### 新增

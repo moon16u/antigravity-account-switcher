@@ -9,6 +9,7 @@ import {
   computeSessionThresholds,
   discoverLiveHub,
   evaluateQuotaAlert,
+  isInPlaceSwitchFeatureEnabled,
   loadGuardSettings,
   pickBestBackupAccount,
   readQuotaAlertSnapshot,
@@ -33,14 +34,14 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = join(__dirname, '..', 'sidecars', 'switcher', 'switcher-worker.mjs');
 const MAX_RPC_BUFFER_BYTES = 2 * 1024 * 1024;
-const SERVER_VERSION = '0.8.0';
+const SERVER_VERSION = '0.8.1';
 const FIXED_RESUME_MESSAGE = '账号已切换完成，请继续刚才未完成的任务。';
 
 export const MCP_TOOLS = Object.freeze([
   {
     name: 'get_switcher_status',
     description:
-      'Get sanitized active Antigravity account status, saved account count, guard settings, current memoryUsage when in-place switching is enabled, and the latest low-quota alert snapshot.',
+      'Get sanitized active Antigravity account status, saved account count, guard settings, and the latest low-quota alert snapshot.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -83,7 +84,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'switch_account',
     description:
-      'Requires Agent Autonomous Switch (autoSwitchEnabled) in Advanced Settings. It is off by default and returns AGENT_SWITCH_DISABLED when off. When inPlaceSwitchEnabled is on, switches without restart by reloading language_server unless total memory reaches memoryMaxMb, which automatically falls back to a full Antigravity restart. When off, restarts the desktop app. Checks active work first, excluding the caller conversationId when provided. With pickBest: true, picks the healthiest backup from local quota snapshots/reset projection and respects opt-in onboarding sync and natural pause.',
+      'Requires Agent Autonomous Switch (autoSwitchEnabled) in Advanced Settings. It is off by default and returns AGENT_SWITCH_DISABLED when off. Checks active work first, excluding the caller conversationId when provided. With pickBest: true, picks the healthiest backup from local quota snapshots/reset projection, backs up the active session, restarts Antigravity cleanly, and respects opt-in onboarding sync and natural pause.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -143,6 +144,10 @@ function attachUsageMeta(candidate, usageById) {
 export function createMcpHandlers(options = {}) {
   const env = { ...process.env, ...(options.env || {}) };
   const paths = resolvePaths(env, options.pathOverrides);
+  const inPlaceFeatureEnabled = isInPlaceSwitchFeatureEnabled(env, options);
+  const toEffectiveSettings = (settings) => (
+    inPlaceFeatureEnabled ? settings : { ...settings, inPlaceSwitchEnabled: false }
+  );
   const memoryMonitor = options.memoryMonitor || createMemoryMonitor({ env, measureFn: options.measureMemoryFn });
   const discoverHubFn = options.discoverLiveHub || discoverLiveHub;
   const detectActiveWorkFn = options.detectActiveWork || detectActiveWork;
@@ -205,7 +210,7 @@ export function createMcpHandlers(options = {}) {
 
     if (name === 'get_switcher_status') {
       const ctx = await resolveLiveContext();
-      const settings = loadGuardSettings(paths);
+      const settings = toEffectiveSettings(loadGuardSettings(paths));
       const memoryUsage = settings.inPlaceSwitchEnabled ? await memoryMonitor.sample().catch(() => null) : null;
       return toolResult({
         ok: true,
@@ -218,6 +223,7 @@ export function createMcpHandlers(options = {}) {
         activeAccountId: ctx.activeAccount?.id || '',
         accountCount: ctx.accounts.length,
         settings,
+        inPlaceSwitchAvailable: inPlaceFeatureEnabled,
         quotaAlert: readQuotaAlertSnapshot(paths),
         memoryUsage,
       });
@@ -522,11 +528,12 @@ export function createMcpHandlers(options = {}) {
       let memSample = null;
       let memoryCapReached = false;
       let inPlaceSwitch = false;
-      if (settings.inPlaceSwitchEnabled) {
+      const effectiveSettings = toEffectiveSettings(settings);
+      if (effectiveSettings.inPlaceSwitchEnabled) {
         memSample = await memoryMonitor.sample({ maxAgeMs: 5_000 }).catch(() => null);
-        memoryCapReached = shouldForceFullRestartForMemory(memSample, settings);
+        memoryCapReached = shouldForceFullRestartForMemory(memSample, effectiveSettings);
         inPlaceSwitch = !memoryCapReached;
-        if (memoryCapReached) appendSwitchLog(paths, `MEMORY_CAP_FALLBACK totalMb=${memSample.totalMb} maxMb=${settings.memoryMaxMb}`);
+        if (memoryCapReached) appendSwitchLog(paths, `MEMORY_CAP_FALLBACK totalMb=${memSample.totalMb} maxMb=${effectiveSettings.memoryMaxMb}`);
       }
       const job = prepareSwitchJob(paths, {
         mode: 'switch',

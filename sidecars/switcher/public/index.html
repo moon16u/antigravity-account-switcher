@@ -102,7 +102,7 @@
                   <option value="50">50%</option>
                 </select>
               </div>
-              <div class="guard-row">
+              <div id="guard-in-place-switch-row" class="guard-row hidden">
                 <div class="guard-row-label">
                   <span id="guard-in-place-switch-label">免重启切号</span>
                   <span class="info-tip">
@@ -110,9 +110,9 @@
                     <span id="guard-in-place-switch-tip" class="info-tip-popover" role="tooltip" popover="hint">低风险：切号时不重启桌面端应用，仅重载本地后端服务，多次切换会逐步增加驻留内存。</span>
                   </span>
                 </div>
-                <button id="guard-in-place-switch" type="button" class="guard-switch" role="switch" aria-checked="true" aria-labelledby="guard-in-place-switch-label" disabled></button>
+                <button id="guard-in-place-switch" type="button" class="guard-switch" role="switch" aria-checked="false" aria-labelledby="guard-in-place-switch-label" disabled></button>
               </div>
-              <div id="guard-memory-max-row" class="guard-row guard-row-threshold">
+              <div id="guard-memory-max-row" class="guard-row guard-row-threshold hidden">
                 <div class="guard-row-label">
                   <span id="guard-memory-max-label">内存占用上限</span>
                   <span id="guard-memory-current" class="guard-version-tag"></span>

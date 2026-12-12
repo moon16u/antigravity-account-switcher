@@ -11,6 +11,7 @@ import {
   computeNaturalPauseMs,
   computeSessionThresholds,
   evaluateQuotaAlert,
+  isInPlaceSwitchFeatureEnabled,
   loadGuardSettings,
   pickBestBackupAccount,
   readQuotaAlertSnapshot,
@@ -170,6 +171,10 @@ export async function createApp(options = {}) {
   const tokenStoreOpts = options.tokenStoreOpts;
   const callLsRpcFn = options.callLsRpc || callLsRpc;
   const quotaService = options.quotaService || createQuotaService({ paths, env, callLsRpcFn });
+  const inPlaceFeatureEnabled = isInPlaceSwitchFeatureEnabled(env, options);
+  const toEffectiveSettings = (settings) => (
+    inPlaceFeatureEnabled ? settings : { ...settings, inPlaceSwitchEnabled: false }
+  );
   const memoryMonitor = options.memoryMonitor || createMemoryMonitor({ env, measureFn: options.measureMemoryFn });
   const getUserStatus = options.getUserStatus || (() => fetchLsUserStatus(env, callLsRpcFn));
   let stateIdentity = null;
@@ -280,7 +285,7 @@ export async function createApp(options = {}) {
 
   async function buildStatePayload({ revealEmails = false, forceMemoryRefresh = false } = {}) {
     const active = readActiveToken(paths, env, tokenStoreOpts);
-    const settings = loadGuardSettings(paths);
+    const settings = toEffectiveSettings(loadGuardSettings(paths));
     const [lsUser, memoryUsage] = await Promise.all([
       getUserStatus(),
       settings.inPlaceSwitchEnabled ? memoryMonitor.sample({ forceRefresh: forceMemoryRefresh }).catch(() => null) : null,
@@ -310,6 +315,7 @@ export async function createApp(options = {}) {
       vaultKeySource: getVaultKeySource(paths, env),
       logs,
       settings,
+      inPlaceSwitchAvailable: inPlaceFeatureEnabled,
       memoryUsage,
       pluginVersion: runningPluginVersion,
       quotaAlert: readQuotaAlertSnapshot(paths),
@@ -631,7 +637,7 @@ export async function createApp(options = {}) {
           // A failed quota capture must not block switching.
         }
       }
-      const settings = loadGuardSettings(paths);
+      const settings = toEffectiveSettings(loadGuardSettings(paths));
       let inPlaceSwitch = false;
       let memoryCapReached = false;
       let memSample = null;
@@ -759,13 +765,19 @@ export async function createApp(options = {}) {
       const blocked = requireSecurityGate(settingsLimit, { scope: 'settings' });
       if (blocked) return blocked;
       try {
-        const nextSettings = saveGuardSettings(paths, data && typeof data === 'object' ? data : {});
+        const patch = data && typeof data === 'object' ? { ...data } : {};
+        if (!inPlaceFeatureEnabled) {
+          delete patch.inPlaceSwitchEnabled;
+          delete patch.memoryMaxMb;
+        }
+        const nextSettings = toEffectiveSettings(saveGuardSettings(paths, patch));
         if (!nextSettings.inPlaceSwitchEnabled) memoryMonitor.invalidate?.();
         await refreshQuotaAlertSnapshot({ syncSource: 'settings' });
         const state = await buildStatePayload({ revealEmails: Boolean(data?.revealEmails) });
         return jsonResponse({
           ...state,
           settings: nextSettings,
+          inPlaceSwitchAvailable: inPlaceFeatureEnabled,
           message: '已更新 Agent 守护与切号设置',
         });
       } catch (err) {

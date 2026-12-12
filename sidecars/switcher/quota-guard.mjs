@@ -7,13 +7,23 @@ import { atomicWriteFile, isPidAlive, maskEmail, readSafeJsonFile } from './vaul
 const MAX_GUARD_JSON_BYTES = 64 * 1024;
 const MAX_HUB_JSON_BYTES = 32 * 1024;
 
+// Dormant since v0.8.1: Antigravity 2.40.0+ enforces scoped CSRF RPC allowlists on principal="sidecar"
+// and blocks AuthLogout/Exit/Restart without a manifest allowlist opt-in. Kept intact for future re-enablement.
+export const IN_PLACE_SWITCH_FEATURE_ENABLED = false;
+
+export function isInPlaceSwitchFeatureEnabled(env = process.env, { allowInPlaceSwitch } = {}) {
+  if (typeof allowInPlaceSwitch === 'boolean') return allowInPlaceSwitch;
+  if (env?.SWITCHER_ENABLE_IN_PLACE_SWITCH === '1') return true;
+  return IN_PLACE_SWITCH_FEATURE_ENABLED;
+}
+
 export const DEFAULT_GUARD_SETTINGS = Object.freeze({
   alertEnabled: true,
   autoSwitchEnabled: false,
   autoResumeEnabled: false,
   skipOnboardingPrompt: false,
   dynamicThresholdEnabled: true,
-  inPlaceSwitchEnabled: true,
+  inPlaceSwitchEnabled: false,
   naturalPauseEnabled: true,
   thresholdPercent: 10,
   memoryMaxMb: 4096,

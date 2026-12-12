@@ -9,7 +9,7 @@
     ['guard-watch-weekly', 'watchWeekly', true],
     ['guard-watch-5h', 'watch5h', true],
     ['guard-alert-enabled', 'alertEnabled', true],
-    ['guard-in-place-switch', 'inPlaceSwitchEnabled', true],
+    ['guard-in-place-switch', 'inPlaceSwitchEnabled', false],
     ['guard-natural-pause', 'naturalPauseEnabled', true],
     ['guard-skip-onboarding', 'skipOnboardingPrompt', false],
     ['guard-auto-switch', 'autoSwitchEnabled', false],
@@ -504,14 +504,18 @@
     return `${Math.round(value)} MB`;
   }
 
+  function inPlaceSwitchAvailable() {
+    return Boolean(state.data?.inPlaceSwitchAvailable);
+  }
+
   function inPlaceSwitchEnabled() {
-    return state.data?.settings?.inPlaceSwitchEnabled !== false;
+    return Boolean(inPlaceSwitchAvailable() && state.data?.settings?.inPlaceSwitchEnabled === true);
   }
 
   function isMemoryCapReached() {
     const s = state.data?.settings;
     const totalMb = Number(state.data?.memoryUsage?.totalMb) || 0;
-    return Boolean(s?.inPlaceSwitchEnabled !== false && totalMb > 0 && totalMb >= Number(s?.memoryMaxMb || 4096));
+    return Boolean(inPlaceSwitchEnabled() && totalMb > 0 && totalMb >= Number(s?.memoryMaxMb || 4096));
   }
 
   function confirmCopyFor(type) {
@@ -1418,10 +1422,13 @@
     const disabled = guardSettingsDisabled();
     const settings = { ...state.data?.settings, ...state.guardPatch };
     const alertEnabled = effectiveValue('alertEnabled', true);
-    const inPlaceEnabled = effectiveValue('inPlaceSwitchEnabled', true);
+    const inPlaceAvailable = inPlaceSwitchAvailable();
+    const inPlaceEnabled = inPlaceAvailable && effectiveValue('inPlaceSwitchEnabled', false);
     const autoSwitchEnabled = effectiveValue('autoSwitchEnabled', false);
 
     el('guard-threshold-row').classList.toggle('guard-row-disabled', !alertEnabled);
+    el('guard-in-place-switch-row').classList.toggle('hidden', !inPlaceAvailable);
+    el('guard-memory-max-row').classList.toggle('hidden', !inPlaceAvailable);
     el('guard-memory-max-row').classList.toggle('guard-row-disabled', !inPlaceEnabled);
     el('guard-dynamic-threshold-row').classList.toggle('guard-row-disabled', !autoSwitchEnabled);
     el('guard-auto-resume-row').classList.toggle('guard-row-disabled', !autoSwitchEnabled);
@@ -1429,10 +1436,13 @@
     for (const [id, key, fallback = false] of GUARD_TOGGLES) {
       const button = el(id);
       const requiresAutoSwitch = key === 'dynamicThresholdEnabled' || key === 'autoResumeEnabled';
-      const buttonDisabled = disabled || (requiresAutoSwitch && !autoSwitchEnabled);
+      const requiresInPlaceFeature = key === 'inPlaceSwitchEnabled';
+      const buttonDisabled = disabled || (requiresAutoSwitch && !autoSwitchEnabled) || (requiresInPlaceFeature && !inPlaceAvailable);
       const enabled = requiresAutoSwitch
         ? autoSwitchEnabled && effectiveValue(key, fallback)
-        : effectiveValue(key, fallback);
+        : requiresInPlaceFeature
+          ? inPlaceEnabled
+          : effectiveValue(key, fallback);
       button.disabled = buttonDisabled;
       button.setAttribute('aria-checked', String(enabled));
     }
@@ -1641,7 +1651,8 @@
       return;
     }
     if (key === 'thresholdPercent' && !effectiveValue('alertEnabled', true)) return;
-    if (key === 'memoryMaxMb' && !effectiveValue('inPlaceSwitchEnabled', true)) return;
+    if ((key === 'inPlaceSwitchEnabled' || key === 'memoryMaxMb') && !inPlaceSwitchAvailable()) return;
+    if (key === 'memoryMaxMb' && !effectiveValue('inPlaceSwitchEnabled', false)) return;
     if (Object.hasOwn(state.guardPatch, key)) {
       renderGuardSettings();
       return;

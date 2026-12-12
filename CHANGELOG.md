@@ -6,6 +6,16 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-12
+
+### Changed
+
+- **Antigravity `2.40.0+` Sidecar RPC policy compatibility: set `Switch Without Restart` & `Memory Usage Cap` dormant and hidden by default** (`sidecars/switcher/quota-guard.mjs`, `main.mjs`, `scripts/mcp-server.mjs`, `public/`):
+  - Starting with Antigravity `2.40.0`, `language_server` enforces scoped CSRF RPC allowlists for `principal="sidecar"` (`enforcement_enabled=true`), blocking sidecar calls to privileged logout/reload RPCs such as `AuthLogout` (while `sandbox.allowed_rpcs` is not yet supported in this host build).
+  - To respect the host's permission boundary and avoid wasted fallback attempts or memory sampling, this release introduces an internal feature flag (`IN_PLACE_SWITCH_FEATURE_ENABLED = false`) that keeps in-place switching off by default and hides the **Switch Without Restart** and **Memory Usage Cap** rows from **Advanced Settings**. Existing `v0.8.0` installations with `inPlaceSwitchEnabled: true` saved in `settings.json` are cleanly normalized to full-restart mode across both Sidecar and MCP with zero memory-probe overhead.
+  - All underlying in-place switch and passive memory-monitoring code plus isolated tests remain intact under CI (**139 tests** total) so the capability can be re-enabled cleanly if Antigravity adds official sidecar RPC opt-in support in a future release.
+  - Refreshed bilingual README documentation and all 6 screenshots for `v0.8.1`.
+
 ## [0.8.0] - 2026-12-12
 
 ### Added

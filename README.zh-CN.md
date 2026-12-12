@@ -7,7 +7,7 @@
 ![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-339933)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)
 
-适用于 **Google Antigravity 2.0** 的跨平台原生侧栏插件（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），采用**低风险、本地优先架构**：官方原生 Google 登录、AES-256-GCM 本地加密存储、本地配额快照与重置倒计时推算，以及面向 Windows、WSL2、Linux 与 macOS 的**免重启切号**与安全重启守护。基于 **Node.js >= 18** 开发，**零外部 npm 依赖**、**零远端 Google API 请求**、**零空闲后台轮询**。
+适用于 **Google Antigravity 2.0** 的跨平台原生侧栏插件（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），采用**低风险、本地优先架构**：官方原生 Google 登录、AES-256-GCM 本地加密存储、本地配额快照与重置倒计时推算，以及面向 Windows、WSL2、Linux 与 macOS 的安全切号重启守护。基于 **Node.js >= 18** 开发，**零外部 npm 依赖**、**零远端 Google API 请求**、**零空闲后台轮询**。
 
 > [!IMPORTANT]
 > **旧版升级提醒（`v0.2.x / v0.3.x` → `v0.4.0`）**：`v0.4.0` 已切换为本地优先的低风险架构（移除远端接口直连、二进制提取与 60 秒后台轮询）。如果你此前安装过旧版本，建议尽快在插件目录执行 `git pull` 并重启 Antigravity。
@@ -33,7 +33,7 @@
   - 全程**不向 Google 发起任何远端 API 调用**，**不做二进制 OAuth 提取或自建浏览器 OAuth 回调**，**不运行后台定时轮询**。
   - 唯一的网络通信是向本机回环地址（`localhost` / `127.0.0.1` / `::1`）的 Antigravity `language_server` 发起带宿主 CSRF 校验的本地 RPC。
 - **官方原生登录添加账号（`+ 添加账号`）**：
-  - 点击「**+ 添加账号**」会自动同步备份当前账号、安全清除当前登录态并切换至官方 Google 登录页（默认免重启重载本地后端，亦可按设置执行完整重启）。
+  - 点击「**+ 添加账号**」会自动同步备份当前账号、安全清除当前登录态并重启桌面端应用进入官方 Google 登录页。
   - 完成登录后，回到侧栏点击「**保存当前账号**」即可加密加入切换列表。
   - 在 **Windows 原生**下，打开或刷新侧栏不启动任何子进程；仅在点击「**保存当前账号**」或切号前自动备份时，按需从 Windows 凭据管理器读取 `gemini:antigravity`（优先通过 Python `ctypes` 调用 Win32 `CredReadW`，不可用时回退至无隐藏参数的 `pwsh` / `powershell.exe`）。
 - **本地配额快照、悬浮「查看用量」与「按余量切换」**：
@@ -45,14 +45,13 @@
 - **系统凭据库 + AES-256-GCM 信封加密（无备份文件堆积）**：
   - 使用 256 位随机 AES-GCM 主密钥加密保存账号库（`vault.enc.json`）、切号前安全备份（`last-token.enc.json`）及一次性切号任务（`jobs/job-<uuid>.enc.json`）；在 **Windows（凭据管理器）**、**macOS（钥匙串）** 与 **桌面 Linux / 带 D-Bus 的 WSL2（Secret Service）** 下，主密钥自动托管于操作系统原生凭据库（支持老版本 `vault.key` 强校验自动迁移），无 Keyring 环境（如默认 WSL2）自动安全回退至 `0600` 本地密钥文件。
   - 每次切号会按邮箱原地更新 `vault.enc.json` 中的最新凭证（绝不生成重复账号条目），原子覆盖唯一的 `last-token.enc.json`，一次性任务文件被读取后立即删除，反复切号也不会堆积冗余备份文件。
-- **免重启切号、内存占用上限与自适应优雅重启**：
-  - **免重启切号（`inPlaceSwitchEnabled`，默认开启）**：切号时保持桌面窗口常驻，先通过本地 `AuthLogout` 清理旧登录态并执行随机 **`3–8 秒` 切号自然停顿**（`naturalPauseEnabled`，默认开启），写入新凭证后仅原地重载本地 `language_server` 并自动将窗口导航至新端口；遇宿主高频重启保护或后端未能拉起时，自动无损回退为完整重启。
-  - **按需内存监控与「内存占用上限」（`memoryMaxMb`，默认 `4 GB`，可选 `2 GB–16 GB`）**：多次免重启切号会逐步增加渲染与 WebView 驻留内存；插件采用纯按需采样（零后台定时轮询）在设置行实时显示当前总内存，一旦切号时总内存达到设定上限，自动回退为完整重启以释放内存。
-  - **脱离进程树执行与完整重启兜底**：通过独立执行器（Windows 原生纯 Node 双派生 `--detach-worker`；Linux/WSL2 优先 `systemd-run --user --scope`）与跨进程 `switch.lock` 执行切号；在完整重启路径下自动适配 Windows/WSL2 的 *Keep In Menu Bar*（`runInBackground`）托盘模式，并经 `cmdkey.exe` 清理旧凭据后安全交接重拉。
+- **自适应优雅重启与活跃任务护栏**：
+  - 通过脱离进程树的独立执行器（Windows 原生纯 Node 双派生 `--detach-worker`；Linux/WSL2 优先 `systemd-run --user --scope`）与跨进程 `switch.lock` 执行切号，确保关闭桌面端应用时不会中断切换流程。
+  - 自动适配 Windows/WSL2 的 *Keep In Menu Bar*（`runInBackground`）托盘模式：先温和关闭可见主窗口，再清理托盘残留进程并等待 `language_server` 落盘退出；Windows 原生经 `cmdkey.exe` 清理旧凭据后以文件交接给桌面端重新导入；重启前支持随机 **`3–8 秒` 切号自然停顿**（`naturalPauseEnabled`，默认开启）。
   - **切号前活跃任务护栏**：自动检测运行中的对话、后台任务、活跃终端与用户子进程，有任务运行时暂停并给出「重新检查并切换」「取消」与记入审计日志（`FORCE_SWITCH_REQUESTED`）的「仍要强制切换」。
 - **事件驱动低额度提醒、MCP 工具与「Agent 自主切号」硬权限门禁**：
   - **随对话周期触发**：`PostInvocation` Hook（`hooks.json` → `scripts/quota-hook.mjs`）写入节流触发文件，Sidecar 通过 `fs.watch` 监听并异步更新本地 `quota-alert.json`（面板查看实时用量时也会零额外 RPC 同步刷新），空闲挂机严格零请求。`PreInvocation` Hook 毫秒级读取本地快照分级去重注入提醒（**`soft`** 软性收尾提醒 → **`hard`** 硬下限提醒）。
-  - **内置零依赖 stdio MCP 服务（`0.8.0`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
+  - **内置零依赖 stdio MCP 服务（`0.8.1`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
   - **「Agent 自主切号」硬权限开关（默认关闭）**：
     - **关闭时**：Agent 仅具备**只读权限**（查询状态、额度与提醒）；MCP 服务层对 `switch_account` 执行 fail-closed 硬拒绝并返回 `AGENT_SWITCH_DISABLED`，「**动态阈值区间**」与「**切号后自动续跑**」同步置灰，手动提醒严格按所选「**低额度提醒阈值**」触发。
     - **开启时**：授权 Agent 在低额度硬下限或用户指令下自主切号（仍受活跃任务护栏约束），并可独立开启会话动态浮动阈值（`dynamicThresholdEnabled`）与「**切号后自动续跑**」（新后端就绪后自动唤醒当前会话，若检测到 Antigravity 原生重启续跑已接管则跳过补发，避免双触发）。
@@ -61,7 +60,7 @@
 ## 使用边界与已知说明
 
 1. **仅支持个人 Google 账号**：仅支持个人消费者账号（`auth_method: "consumer"`），企业版 / Google Workspace SSO 凭据会被拒绝。
-2. **免重启切号与驻留内存边界**：默认开启的「免重启切号」仅原地重载本地 `language_server` 而不关闭桌面窗口，多次切换会逐步累积少量驻留内存——达到「内存占用上限」或触发宿主 60 秒内连续重启上限时会自动回退为完整重启以释放内存；关闭该开关则每次均完整重启客户端。
+2. **切号需重启桌面端应用**：Antigravity 的登录态常驻于运行中的 `language_server` 进程内，且自 `2.40.0` 起宿主启用了 Sidecar 作用域 RPC 权限拦截（不再向 Sidecar 开放 `AuthLogout` 等重载接口），因此插件默认通过关闭桌面端应用、等待 `language_server` 落盘退出、替换凭据并重开客户端完成切换（原免重启切号与内存监控代码已在仓库中保留休眠，待未来宿主开放官方接口后再评估启用）。
 3. **非活跃账号用量为本地推算**：非活跃账号展示上次活跃时采集的本地快照与重置倒计时推算，切入该账号后自动校准为实时值；插件刻意不发起任何远端配额轮询。
 4. **仅通过官方原生登录添加账号**：不提供自建浏览器 OAuth 或运行时二进制提取。
 5. **外层标签页标题为静态英文**：Antigravity 插件清单目前仅支持静态字符串，插件列表与侧栏标签统一显示为 **`Account Switcher`**，面板内全部文案支持一键切换 **`中 / EN`**。
@@ -158,12 +157,12 @@
 
 ## 仓库结构
 
-- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.0`）
-- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.0`）
+- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.1`）
+- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.1`）
 - `hooks.json` / `scripts/quota-hook.mjs` — 轻量事件驱动 `PreInvocation` / `PostInvocation` Hook
 - `skills/switch-account/SKILL.md` — 面向 Agent 的 `/switch-account` 技能工作流
 - `sidecars/switcher/main.mjs` — Sidecar HTTP 服务、`fs.watch` 触发刷新、安全门禁与限流
-- `sidecars/switcher/memory-monitor.mjs` — 按需跨平台 Antigravity 总内存采样器（零后台轮询，供「内存占用上限」判定）
+- `sidecars/switcher/memory-monitor.mjs` — 按需跨平台 Antigravity 总内存采样器（默认随免重启切号一并休眠保留）
 - `sidecars/switcher/quota-snapshots.mjs` — 本地配额快照存储、活跃账号本地查询与重置推算
 - `sidecars/switcher/quota-guard.mjs` — 软/硬阈值判定、动态抖动、自然停顿、备用号排序与活跃 Hub 探测
 - `sidecars/switcher/key-store.mjs` — 系统凭据库主密钥托管（Windows 凭据管理器、macOS 钥匙串、Linux Secret Service）、stdin 写入、回读校验迁移与文件回退
@@ -171,10 +170,10 @@
 - `sidecars/switcher/token-store.mjs` — 跨平台凭据读写层（macOS Keychain、Linux Secret Service、Windows 按需读取与 `cmdkey.exe` 交接、WSL2 文件存储）
 - `sidecars/switcher/platform.mjs` — 运行时检测、路径转换、桌面端重启与可选引导同步
 - `sidecars/switcher/active-work.mjs` — 切号前回环 RPC 与用户子进程检测护栏
-- `sidecars/switcher/switcher-worker.mjs` — 脱离进程树的独立免重启/完整重启切号、原生登录与自动续跑执行器
+- `sidecars/switcher/switcher-worker.mjs` — 脱离进程树的独立切号、原生登录与自动续跑执行器（含休眠保留的原地重载路径）
 - `sidecars/switcher/updater.mjs` — 纯手动 GitHub Release 检查与更新模块（支持 Git 快进与纯 Node USTAR/PAX 归档校验、白名单重定向及原子写入）
 - `sidecars/switcher/public/` — 侧栏 Web UI（`index.html`、`app.js`、`styles.css` 及离线 `fonts/GoogleSans-Latin.woff2`，`OFL-1.1`）
-- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `138` 项，覆盖 `in-place-and-memory.test.mjs`、`switcher.test.mjs`、`mcp-and-hook.test.mjs` 与 `updater-and-resume.test.mjs`）
+- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `139` 项，覆盖 `in-place-and-memory.test.mjs`、`switcher.test.mjs`、`mcp-and-hook.test.mjs` 与 `updater-and-resume.test.mjs`）
 - `CHANGELOG.md` / `CHANGELOG.zh-CN.md` — 中英文双语更新日志
 
 ## 运行测试

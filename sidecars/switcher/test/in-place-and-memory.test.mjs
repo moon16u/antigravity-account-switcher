@@ -700,6 +700,7 @@ test('sidecar and MCP switch without restart below memoryMaxMb and auto-fallback
   let probeCount = 0;
   const spawnedJobs = [];
   const dispatch = await startSidecar(t, env, {
+    allowInPlaceSwitch: true,
     getUserStatus: async () => ({ lsConnected: true, email: 'active@example.com', tierName: 'Google AI Pro' }),
     measureMemoryFn: async () => {
       probeCount += 1;
@@ -749,6 +750,7 @@ test('sidecar and MCP switch without restart below memoryMaxMb and auto-fallback
   currentMb = 1800;
   const mcp = createMcpHandlers({
     env,
+    allowInPlaceSwitch: true,
     discoverLiveHub: async () => null,
     detectActiveWork: async () => ({ busy: false, items: [] }),
     callLsRpc: async () => null,
@@ -1065,4 +1067,62 @@ test('in-place switch succeeds when Electron reuses ANTIGRAVITY_SERVER_CSRF_TOKE
   const log = readFileSync(paths.logPath, 'utf8');
   assert.match(log, /IN_PLACE_NEW_HUB_DETECTED pid=24620/);
   assert.match(log, /IN_PLACE_SWITCH_OK pid=24620/);
+});
+
+test('v0.8.1 keeps in-place switching dormant by default even when legacy settings.json has inPlaceSwitchEnabled=true', async (t) => {
+  const { env, paths } = sandbox(t);
+  writeActiveTokenRaw(paths, token('active@example.com'), env);
+  importAccount(paths, { credentialText: token('active@example.com'), label: 'Active', env });
+  const backup = importAccount(paths, { credentialText: token('backup@example.com'), label: 'Backup', env });
+  saveGuardSettings(paths, { inPlaceSwitchEnabled: true, memoryMaxMb: 4096, autoSwitchEnabled: true });
+
+  let memoryProbes = 0;
+  const sidecarJobs = [];
+  const dispatch = await startSidecar(t, env, {
+    getUserStatus: async () => ({ lsConnected: true, email: 'active@example.com', tierName: 'Google AI Pro' }),
+    measureMemoryFn: async () => {
+      memoryProbes += 1;
+      return { runtime: 'wsl', totalMb: 2048, appMb: 1200, serverMb: 848, processCount: 8 };
+    },
+    spawnWorker: async (jobPath, dataDir, workerEnv) => sidecarJobs.push({ jobPath, dataDir, workerEnv }),
+  });
+  const post = async (url, body) => (await dispatch(url, body)).json();
+
+  assert.equal(DEFAULT_GUARD_SETTINGS.inPlaceSwitchEnabled, false);
+  const state = await post('/api/state', { forceMemoryRefresh: true });
+  assert.equal(state.inPlaceSwitchAvailable, false);
+  assert.equal(state.settings.inPlaceSwitchEnabled, false);
+  assert.equal(state.memoryUsage, null);
+  assert.equal(memoryProbes, 0);
+
+  const sw = await post('/api/accounts/switch', { id: backup.id });
+  assert.equal(sw.inPlaceSwitch, false);
+  assert.equal(sw.memoryCapReached, false);
+  assert.equal(memoryProbes, 0);
+  const key = getOrCreateKey(paths, env, { useKeyring: false });
+  const sidecarJob = decryptPayload(JSON.parse(readFileSync(sidecarJobs[0].jobPath, 'utf8')), key);
+  assert.equal(sidecarJob.inPlaceSwitch, false);
+  await runWorker(sidecarJobs[0].jobPath, { ...sidecarJobs[0].workerEnv, SWITCHER_DRY_RUN: '1' }, sidecarJobs[0].dataDir);
+
+  const mcpJobs = [];
+  const mcp = createMcpHandlers({
+    env,
+    discoverLiveHub: async () => null,
+    detectActiveWork: async () => ({ busy: false, items: [] }),
+    callLsRpc: async () => null,
+    measureMemoryFn: async () => {
+      memoryProbes += 1;
+      return { runtime: 'wsl', totalMb: 2048, appMb: 1200, serverMb: 848, processCount: 8 };
+    },
+    spawnWorker: async (jobPath, dataDir, workerEnv) => mcpJobs.push({ jobPath, dataDir, workerEnv }),
+  });
+  const mcpStatus = JSON.parse((await mcp.handleToolCall('get_switcher_status')).content[0].text);
+  assert.equal(mcpStatus.inPlaceSwitchAvailable, false);
+  assert.equal(mcpStatus.settings.inPlaceSwitchEnabled, false);
+  assert.equal(mcpStatus.memoryUsage, null);
+  const mcpSwitch = JSON.parse((await mcp.handleToolCall('switch_account', { accountId: backup.id })).content[0].text);
+  assert.equal(mcpSwitch.inPlaceSwitch, false);
+  assert.equal(memoryProbes, 0);
+  const mcpJob = decryptPayload(JSON.parse(readFileSync(mcpJobs[0].jobPath, 'utf8')), key);
+  assert.equal(mcpJob.inPlaceSwitch, false);
 });
