@@ -354,7 +354,9 @@ test('dual-slot unified login: detection, priority read/fallback, write cleanup,
     winKeyringClear: () => ({ ok: true, cleared: true, state: 'cleared', deletedCount: 1, backend: 'python' }),
   });
   assert.deepEqual(winWrite, { target: 'file', keyringCleared: true, keyringState: 'cleared', slot: 'unified' });
-  assert.equal(readFileSync(krPaths.unifiedTokenPath, 'utf8'), nextTok);
+  const winWrittenObj = JSON.parse(readFileSync(krPaths.unifiedTokenPath, 'utf8'));
+  assert.equal(winWrittenObj.id_token_email, 'next-unified@example.com');
+  assert.equal(winWrittenObj.unified, true);
   assert.equal(existsSync(krPaths.tokenPath), false);
 
   // macOS/Linux dual-slot keyring: writes active user, clears inactive user & both token files; read falls back across slots
@@ -376,7 +378,12 @@ test('dual-slot unified login: detection, priority read/fallback, write cleanup,
   // Write to unified keyring clears legacy keyring slot and both stale token files
   const macWrite = writeActiveTokenRaw(krPaths, nextTok, {}, { runtime: 'darwin', keyringBackend: dualBackend });
   assert.deepEqual(macWrite, { target: 'keyring', keyringCleared: false, keyringState: 'na', slot: 'unified' });
-  assert.equal(slots.get(KEYRING_USER_UNIFIED), nextTok);
+  assert.ok(slots.get(KEYRING_USER_UNIFIED).startsWith('go-keyring-base64:'));
+  const macWrittenObj = JSON.parse(
+    Buffer.from(slots.get(KEYRING_USER_UNIFIED).slice('go-keyring-base64:'.length), 'base64').toString('utf8')
+  );
+  assert.equal(macWrittenObj.id_token_email, 'next-unified@example.com');
+  assert.equal(macWrittenObj.unified, true);
   assert.equal(slots.has(KEYRING_USER), false);
   assert.equal(existsSync(krPaths.tokenPath), false);
   assert.equal(existsSync(krPaths.unifiedTokenPath), false);
