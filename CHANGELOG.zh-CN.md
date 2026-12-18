@@ -6,6 +6,22 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.4] - 2026-12-18
+
+### 修复
+
+- **改为按目标凭证自身类型（`unified` vs `legacy`）自动选槽并同步维护 `*-unified-session` 标记**（`sidecars/switcher/token-store.mjs`）：
+  - Antigravity `2.39.0+` / `2.40.0+` 的旧槽位与统一登录新槽位（`unified: true`）采用两套不同的 Google OAuth `client_id`，两套 `refresh_token` 不可混用。此前若磁盘上已存在 `*-unified-session` 标记，切往以前保存的旧槽账号时会误将旧 `refresh_token` 写入新槽并贴上 `unified: true`，导致刷新被拒、每次都被踢回浏览器重登。
+  - `writeActiveTokenRaw` 现改为直接按目标凭证自身判定（`isUnifiedTokenPayload`）：
+    - **新槽目标账号（`unified: true`）**：写入统一槽位（`gemini:antigravity-unified` / `jetski-standalone-oauth-token-unified`）、清理旧槽残留，并按平台补齐对应标记文件（Windows/macOS/桌面 Linux 为 `antigravity-unified-session`，WSL/文件模式为 `jetski-standalone-oauth-token-unified-session`）。
+    - **旧槽目标账号（无 `unified: true`）**：原样写入旧槽（绝不伪造 `unified: true`）、清理新槽残留，并删除两个 `*-unified-session` 标记文件，使新老账号可在 `2.41+` 下无缝互切、无需逐个重登。
+  - `removeActiveTokenRaw`（`+ 添加账号` / `new-login`）同步清理两个 `*-unified-session` 标记，确保原生登录从干净状态开始。
+  - **旧槽位停用说明**：若未来 Antigravity 彻底下线旧槽位，切入旧槽保存的账号时宿主会弹出一次官方原生浏览器登录页；完成登录并在侧栏点击「保存当前账号」覆盖更新后，该账号即升级为 `unified` 新槽位凭证，后续继续正常无感切换（已同步写入中英文 README）。
+
+### 测试
+
+- 更新并扩充双槽位回归测试（`keyring-relaunch-and-hardening.test.mjs`、`switcher.test.mjs`），完整覆盖 Windows / macOS / WSL 下 `unified ↔ legacy` 跨槽互切、标记文件增删与 `new-login` 清理（**148 项**全隔离测试在常规与 `--use-env-proxy` 模式下均全绿）。
+
 ## [0.8.3] - 2026-12-18
 
 ### 修复

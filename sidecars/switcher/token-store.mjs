@@ -134,6 +134,64 @@ export function hasUnifiedSessionMarker(paths) {
   return isUnifiedSessionActive(paths);
 }
 
+export function isUnifiedTokenPayload(rawJson) {
+  if (typeof rawJson !== 'string' || !rawJson.trim()) return false;
+  try {
+    const parsed = JSON.parse(rawJson);
+    return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.unified === true);
+  } catch {
+    return false;
+  }
+}
+
+function collectUnifiedMarkerPaths(paths) {
+  const keyringMarkerPath =
+    typeof paths?.geminiDir === 'string' && paths.geminiDir
+      ? join(paths.geminiDir, UNIFIED_SESSION_MARKER)
+      : '';
+  const fileMarkerPath =
+    typeof paths?.tokenPath === 'string' && paths.tokenPath
+      ? `${paths.tokenPath}-unified-session`
+      : '';
+  const all = [];
+  const pushUnique = (p) => {
+    if (typeof p === 'string' && p && !all.includes(p)) all.push(p);
+  };
+  if (Array.isArray(paths?.unifiedSessionFlagPaths)) {
+    for (const p of paths.unifiedSessionFlagPaths) pushUnique(p);
+  }
+  pushUnique(keyringMarkerPath);
+  pushUnique(fileMarkerPath);
+  return { keyringMarkerPath, fileMarkerPath, all };
+}
+
+function syncUnifiedSessionMarkers(paths, targetUnified, { useKeyringMarker = false } = {}) {
+  const { keyringMarkerPath, fileMarkerPath, all } = collectUnifiedMarkerPaths(paths);
+  if (!targetUnified) {
+    for (const flagPath of all) {
+      bestEffortUnlink(flagPath);
+    }
+    return;
+  }
+  const primary = useKeyringMarker
+    ? keyringMarkerPath || fileMarkerPath
+    : fileMarkerPath || keyringMarkerPath;
+  if (primary) {
+    try {
+      if (!assertNotSymlink(primary)) {
+        atomicWriteFile(primary, '', 0o600);
+      }
+    } catch {
+      // Ignore marker sync error on symlink/unwritable target
+    }
+  }
+  for (const flagPath of all) {
+    if (flagPath !== primary) {
+      bestEffortUnlink(flagPath);
+    }
+  }
+}
+
 export function encodeGoKeyringSecret(rawJson) {
   return `go-keyring-base64:${Buffer.from(String(rawJson || ''), 'utf8').toString('base64')}`;
 }
@@ -738,22 +796,27 @@ function normalizeWinKeyringClearResult(rawRes) {
 
 export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}) {
   const runtime = opts.runtime || detectRuntime(env);
-  const { unified, slot, activePath, inactivePath, legacyPath, unifiedPath } = resolveTokenSlotPaths(paths);
-  const activeUser = unified ? KEYRING_USER_UNIFIED : KEYRING_USER;
-  const inactiveUser = unified ? KEYRING_USER : KEYRING_USER_UNIFIED;
+  const { legacyPath, unifiedPath } = resolveTokenSlotPaths(paths);
+  const targetUnified = isUnifiedTokenPayload(rawJson);
+  const slot = targetUnified ? 'unified' : 'legacy';
+  const activePath = targetUnified ? unifiedPath || legacyPath : legacyPath;
+  const inactivePath = targetUnified ? legacyPath : unifiedPath;
+  const activeUser = targetUnified ? KEYRING_USER_UNIFIED : KEYRING_USER;
+  const inactiveUser = targetUnified ? KEYRING_USER : KEYRING_USER_UNIFIED;
 
   if (shouldClearWindowsKeyring(paths, env, runtime)) {
     const clearRes =
       typeof opts.winKeyringClear === 'function'
         ? normalizeWinKeyringClearResult(opts.winKeyringClear())
         : clearWindowsKeyringEntryDetailed(env);
-    const payloadToWrite = unified
+    const payloadToWrite = targetUnified
       ? mergeUnifiedPayload(readRegularFileIfSmall(activePath), rawJson)
       : rawJson;
     atomicWriteFile(activePath, payloadToWrite, 0o600);
     if (inactivePath && inactivePath !== activePath) {
       bestEffortUnlink(inactivePath);
     }
+    syncUnifiedSessionMarkers(paths, targetUnified, { useKeyringMarker: true });
     return {
       target: 'file',
       keyringCleared: Boolean(clearRes.cleared),
@@ -767,19 +830,17 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
   const dualKeyring = isDualSlotBackend(backend);
 
   if (useKeyring && backend) {
-    const existingUnified = dualKeyring ? tryReadKeyringUser(backend, KEYRING_USER_UNIFIED, true) : '';
-    const useUnifiedKeyring = Boolean(dualKeyring && (unified || existingUnified));
-    const effectiveSlot = useUnifiedKeyring ? 'unified' : slot;
-    const effectiveActiveUser = useUnifiedKeyring ? KEYRING_USER_UNIFIED : activeUser;
-    const effectiveInactiveUser = useUnifiedKeyring ? KEYRING_USER : inactiveUser;
+    const useUnifiedKeyring = Boolean(dualKeyring && targetUnified);
+    const effectiveSlot = useUnifiedKeyring ? 'unified' : 'legacy';
+    const existingUnified = useUnifiedKeyring ? tryReadKeyringUser(backend, KEYRING_USER_UNIFIED, true) : '';
     try {
       if (dualKeyring) {
         const normalizedPayload = useUnifiedKeyring ? mergeUnifiedPayload(existingUnified, rawJson) : rawJson;
         const secretToWrite =
           runtime === 'darwin' && useUnifiedKeyring ? encodeGoKeyringSecret(normalizedPayload) : normalizedPayload;
-        backend.write(secretToWrite, effectiveActiveUser);
+        backend.write(secretToWrite, activeUser);
         try {
-          backend.remove(effectiveInactiveUser);
+          backend.remove(inactiveUser);
         } catch {
           // Best-effort clear inactive slot keyring entry
         }
@@ -790,29 +851,32 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
       if (unifiedPath && unifiedPath !== legacyPath) {
         bestEffortUnlink(unifiedPath);
       }
+      syncUnifiedSessionMarkers(paths, useUnifiedKeyring, { useKeyringMarker: true });
       return { target: 'keyring', keyringCleared: false, keyringState: 'na', slot: effectiveSlot };
     } catch {
       const keyringCleared = removeFromKeyringBackend(backend, dualKeyring);
-      const fallbackPath = useUnifiedKeyring ? unifiedPath || activePath : activePath;
-      const fallbackInactive = fallbackPath === unifiedPath ? legacyPath : unifiedPath;
-      const payloadToWrite = useUnifiedKeyring
+      const fallbackPath = targetUnified ? unifiedPath || legacyPath : legacyPath;
+      const fallbackInactive = targetUnified ? legacyPath : unifiedPath;
+      const payloadToWrite = targetUnified
         ? mergeUnifiedPayload(existingUnified || readRegularFileIfSmall(fallbackPath), rawJson)
         : rawJson;
       atomicWriteFile(fallbackPath, payloadToWrite, 0o600);
       if (fallbackInactive && fallbackInactive !== fallbackPath) {
         bestEffortUnlink(fallbackInactive);
       }
-      return { target: 'file', keyringCleared, keyringState: keyringCleared ? 'cleared' : 'na', slot: effectiveSlot };
+      syncUnifiedSessionMarkers(paths, targetUnified, { useKeyringMarker: false });
+      return { target: 'file', keyringCleared, keyringState: keyringCleared ? 'cleared' : 'na', slot };
     }
   }
 
-  const payloadToWrite = unified
+  const payloadToWrite = targetUnified
     ? mergeUnifiedPayload(readRegularFileIfSmall(activePath), rawJson)
     : rawJson;
   atomicWriteFile(activePath, payloadToWrite, 0o600);
   if (inactivePath && inactivePath !== activePath) {
     bestEffortUnlink(inactivePath);
   }
+  syncUnifiedSessionMarkers(paths, targetUnified, { useKeyringMarker: false });
   return { target: 'file', keyringCleared: false, keyringState: 'na', slot };
 }
 
@@ -846,6 +910,7 @@ export function removeActiveTokenRaw(paths, env = process.env, opts = {}) {
       fileRemoved = true;
     }
   }
+  syncUnifiedSessionMarkers(paths, false);
 
   return { keyringRemoved, keyringState, fileRemoved };
 }

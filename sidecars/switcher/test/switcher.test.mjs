@@ -1830,8 +1830,8 @@ test('token-store: Antigravity 2.40+ unified keyring routing, go-keyring encodin
   assert.equal(JSON.parse(readUnified.raw).id_token_email, 'unified@example.com');
   assert.equal(JSON.parse(readUnified.raw).writer_id, 'writer-xyz');
 
-  // Writing a legacy-shaped token while unified session is active preserves writer_id + unified=true and uses go-keyring-base64 on macOS.
-  const incomingLegacy = JSON.stringify({
+  // Writing a unified token preserves existing writer_id and uses go-keyring-base64 on macOS, while keeping the session marker.
+  const incomingUnified = JSON.stringify({
     token: {
       access_token: 'ya29.next',
       refresh_token: '1//next-refresh-value',
@@ -1839,9 +1839,10 @@ test('token-store: Antigravity 2.40+ unified keyring routing, go-keyring encodin
       expiry: '2026-12-18T16:00:00.000Z',
     },
     auth_method: 'consumer',
+    unified: true,
     id_token_email: 'next@example.com',
   });
-  const writeRes = writeActiveTokenRaw(paths, incomingLegacy, {}, { runtime: 'darwin', keyringBackend: unifiedBackend });
+  const writeRes = writeActiveTokenRaw(paths, incomingUnified, {}, { runtime: 'darwin', keyringBackend: unifiedBackend });
   assert.deepEqual(writeRes, { target: 'keyring', keyringCleared: false, keyringState: 'na', slot: 'unified' });
   assert.ok(store.get(KEYRING_USER_UNIFIED).startsWith('go-keyring-base64:'));
   const writtenUnified = JSON.parse(decodeMacKeychainSecret(store.get(KEYRING_USER_UNIFIED)));
@@ -1849,12 +1850,33 @@ test('token-store: Antigravity 2.40+ unified keyring routing, go-keyring encodin
   assert.equal(writtenUnified.unified, true);
   assert.equal(writtenUnified.writer_id, 'writer-xyz');
   assert.equal(store.has(KEYRING_USER), false);
+  assert.equal(hasUnifiedSessionMarker(paths), true);
 
-  // Removing clears both unified and legacy keyring entries.
+  // Writing a legacy token (without unified: true) routes to legacy slot and removes the unified marker instead of forging unified=true.
+  const incomingLegacy = JSON.stringify({
+    token: {
+      access_token: 'ya29.legacy',
+      refresh_token: '1//legacy-refresh-value',
+      token_type: 'Bearer',
+      expiry: '2026-12-18T16:00:00.000Z',
+    },
+    auth_method: 'consumer',
+    id_token_email: 'legacy@example.com',
+  });
+  const legacyWriteRes = writeActiveTokenRaw(paths, incomingLegacy, {}, { runtime: 'darwin', keyringBackend: unifiedBackend });
+  assert.deepEqual(legacyWriteRes, { target: 'keyring', keyringCleared: false, keyringState: 'na', slot: 'legacy' });
+  assert.equal(store.has(KEYRING_USER_UNIFIED), false);
+  assert.equal(JSON.parse(store.get(KEYRING_USER)).unified, undefined);
+  assert.equal(hasUnifiedSessionMarker(paths), false);
+
+  // Removing clears both unified and legacy keyring entries and session markers.
+  writeFileSync(join(geminiDir, UNIFIED_SESSION_MARKER), '', { mode: 0o600 });
+  store.set(KEYRING_USER_UNIFIED, 'stale-unified');
   store.set(KEYRING_USER, 'stale');
   const rmRes = removeActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: unifiedBackend });
   assert.deepEqual(rmRes, { keyringRemoved: true, keyringState: 'na', fileRemoved: false });
   assert.equal(store.size, 0);
+  assert.equal(hasUnifiedSessionMarker(paths), false);
 
   // Fallback catch on writeActiveTokenRaw still clears legacy entry even if removing unified throws.
   const partialFailStore = new Map([[KEYRING_USER, 'stale-legacy']]);
@@ -1871,7 +1893,7 @@ test('token-store: Antigravity 2.40+ unified keyring routing, go-keyring encodin
       return partialFailStore.delete(account);
     },
   };
-  const fallbackWriteRes = writeActiveTokenRaw(paths, incomingLegacy, {}, {
+  const fallbackWriteRes = writeActiveTokenRaw(paths, incomingUnified, {}, {
     runtime: 'darwin',
     keyringBackend: partialFailBackend,
   });

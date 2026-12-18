@@ -51,7 +51,7 @@
   - **切号前活跃任务护栏**：自动检测运行中的对话、后台任务、活跃终端与用户子进程，有任务运行时暂停并给出「重新检查并切换」「取消」与记入审计日志（`FORCE_SWITCH_REQUESTED`）的「仍要强制切换」。
 - **事件驱动低额度提醒、MCP 工具与「Agent 自主切号」硬权限门禁**：
   - **随对话周期触发**：`PostInvocation` Hook（`hooks.json` → `scripts/quota-hook.mjs`）写入节流触发文件，Sidecar 通过 `fs.watch` 监听并异步更新本地 `quota-alert.json`（面板查看实时用量时也会零额外 RPC 同步刷新），空闲挂机严格零请求。`PreInvocation` Hook 毫秒级读取本地快照分级去重注入提醒（**`soft`** 软性收尾提醒 → **`hard`** 硬下限提醒）。
-  - **内置零依赖 stdio MCP 服务（`0.8.3`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
+  - **内置零依赖 stdio MCP 服务（`0.8.4`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
   - **「Agent 自主切号」硬权限开关（默认关闭）**：
     - **关闭时**：Agent 仅具备**只读权限**（查询状态、额度与提醒）；MCP 服务层对 `switch_account` 执行 fail-closed 硬拒绝并返回 `AGENT_SWITCH_DISABLED`，「**动态阈值区间**」与「**切号后自动续跑**」同步置灰，手动提醒严格按所选「**低额度提醒阈值**」触发。
     - **开启时**：授权 Agent 在低额度硬下限或用户指令下自主切号（仍受活跃任务护栏约束），并可独立开启会话动态浮动阈值（`dynamicThresholdEnabled`）与「**切号后自动续跑**」（新后端就绪后自动唤醒当前会话，若检测到 Antigravity 原生重启续跑已接管则跳过补发，避免双触发）。
@@ -151,14 +151,15 @@
 - **OS Keyring 信封加密与本地威胁边界**：每条密文使用 AES-256-GCM 配合唯一 12 字节随机 IV 与 16 字节认证标签，任何篡改直接拒绝解密。在 Windows、macOS 与带 D-Bus 的桌面 Linux 下，256 位主密钥托管于系统原生凭据库（`antigravity-account-switcher:vault-key`）而非与 `vault.enc.json` 同目录明文落盘；密钥写入全程经 `stdin` 传递（绝不进入命令行参数），单进程内做内存缓存，老用户迁移强制回读比对一致后才覆写清理旧 `vault.key`。Windows 用户可在 **控制面板 → 凭据管理器 → Windows 凭据 → 普通凭据 → `antigravity-account-switcher:vault-key`** 查看条目（或运行 `cmdkey /list:antigravity-account-switcher:vault-key`），macOS 用户可在 **钥匙串访问 → 登录 → `antigravity-account-switcher`** 查看。这可有效防范目录打包泄露、云盘误同步与跨用户读取；不过与所有免主密码的桌面凭据库一样，无法抵御已在本机获得同用户完整执行权限的恶意软件。由于 `vault.enc.json` 与本机系统凭据库中的主密钥绑定，更换电脑或重装系统后若仅拷贝旧数据目录，会出现无法解密提示（`VAULT_DECRYPT_FAILED`），此时只需删除旧的 `vault.enc.json` 并通过官方原生登录重新保存账号即可。无系统凭据库环境（如默认 WSL2）自动安全回退至 `0600` `vault.key` 文件。
 - **自动续跑防提示词注入加固**：MCP `switch_account` 不接受 Agent 传入任意自定义续跑文本；开启「切号后自动续跑」时始终使用内置固定良性唤醒语，防止间接 Prompt 注入借切号重启在新账号会话中持久化执行指令。
 - **文件系统与进程加固**：拒绝敏感路径符号链接（`lstatSync`）、校验目录边界（`assertInsideDir`）、临时文件 + `renameSync` 原子写入、过滤原型链污染键；子进程调用一律使用参数数组（禁用 `shell: true`），活跃子进程提示仅显示可执行文件名与 PID，不泄露命令行参数。
-- **Windows 原生凭据读取**：按需通过 Python `ctypes` 调用 `CredReadW`，不可用时依次回退至普通 `pwsh` / `powershell.exe -Command`（绝不使用 `-WindowStyle Hidden` 或 `-EncodedCommand`）；若备份读取失败会在重启前中止操作。
+- **Windows 原生凭据读写与清理**：按需通过 Python `ctypes` 调用 `CredReadW` / `CredDeleteW`，不可用时依次回退至普通 `pwsh` / `powershell.exe -Command`（绝不使用 `-WindowStyle Hidden` 或 `-EncodedCommand`）与 4 目标 `cmdkey.exe`；若备份读取失败会在重启前中止操作。
+- **双槽位凭据自动路由（旧槽位 vs `unified` 新槽位）**：Antigravity `2.39.0+` / `2.40.0+` 对传统登录态（`gemini:antigravity` / `jetski-standalone-oauth-token`）与统一登录态（带 `unified: true`，`gemini:antigravity-unified` / `jetski-standalone-oauth-token-unified`）使用两套独立的 OAuth `client_id`。本插件切号时会按目标账号自身的凭证类型自动选槽，并同步创建或清理对应的 `*-unified-session` 标记文件，因此已保存的旧槽账号与新登录的 `unified` 账号可无缝互切、无需强制重登。**若未来 Antigravity 彻底停用旧槽位**，切入旧槽保存的账号时宿主会弹出一次官方原生浏览器登录页；完成登录并在侧栏点击「保存当前账号」覆盖更新该账号后，即可自动升级为 `unified` 新槽位凭证，后续继续正常无感切换。
 - **额度预警提示词加固**：系统消息不再拼入账号标签、邮箱或账号 ID（仅保留经范围裁剪的备用号纯数字余量）；会话 ID 统一经 `/^[A-Za-z0-9_.:-]{4,128}$/` 校验（拦截 `..` 与原型链键），百分比严格限制在有效范围内。
 - **最小化外网边界**：账号、凭据与额度链路全程严格本地化（仅本机回环 `language_server` RPC + 宿主 CSRF 校验，默认零后台外网请求）；仅在用户手动点击「检查更新 / 立即更新」时访问官方 GitHub Release 页面与归档包。
 
 ## 仓库结构
 
-- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.3`）
-- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.3`）
+- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.4`）
+- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.4`）
 - `hooks.json` / `scripts/quota-hook.mjs` — 轻量事件驱动 `PreInvocation` / `PostInvocation` Hook
 - `skills/switch-account/SKILL.md` — 面向 Agent 的 `/switch-account` 技能工作流
 - `sidecars/switcher/main.mjs` — Sidecar HTTP 服务、`fs.watch` 触发刷新、安全门禁与限流

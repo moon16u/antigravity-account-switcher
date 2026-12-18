@@ -6,6 +6,22 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.4] - 2026-12-18
+
+### Fixed
+
+- **Route dual-slot writes by target token type (`unified` vs `legacy`) and sync `*-unified-session` markers** (`sidecars/switcher/token-store.mjs`):
+  - Antigravity `2.39.0+` / `2.40.0+` issues legacy-slot and unified-slot (`unified: true`) refresh tokens under separate Google OAuth `client_id`s, which cannot be cross-refreshed. Previously, switching to an older legacy-saved account while a `*-unified-session` marker existed on disk wrote the legacy refresh token into the unified slot with `unified: true`, causing Google OAuth to reject it and force re-login.
+  - `writeActiveTokenRaw` now inspects the target token itself (`isUnifiedTokenPayload`):
+    - **Unified targets (`unified: true`)** write to the unified slot (`gemini:antigravity-unified` / `jetski-standalone-oauth-token-unified`), clear the legacy slot, and ensure the platform's matching session marker exists (`antigravity-unified-session` for OS Keyring platforms, `jetski-standalone-oauth-token-unified-session` for file-mode / WSL).
+    - **Legacy targets (without `unified: true`)** write to the legacy slot without stamping `unified: true`, clear the unified slot, and remove both `*-unified-session` markers so Antigravity switches back cleanly without forcing re-login.
+  - `removeActiveTokenRaw` (`+ Add Account` / `new-login`) also clears both `*-unified-session` markers so native sign-in starts from a clean slate.
+  - **Note on future legacy-slot retirement**: if Antigravity eventually retires the legacy OAuth slot, switching to a legacy-saved account will trigger one official native browser sign-in; after signing in, clicking **Save Current Account** in the sidebar upgrades that saved account to a `unified` credential for seamless switching going forward (documented in `README.md` / `README.zh-CN.md`).
+
+### Tests
+
+- Updated and expanded dual-slot tests (`keyring-relaunch-and-hardening.test.mjs`, `switcher.test.mjs`) to cover cross-slot `unified ↔ legacy` switching, marker creation/removal on Windows/macOS/WSL, and `new-login` marker cleanup (**148 isolated tests**, all passing on both standard and `--use-env-proxy` runs).
+
 ## [0.8.3] - 2026-12-18
 
 ### Fixed
