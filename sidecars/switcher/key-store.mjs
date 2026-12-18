@@ -26,7 +26,8 @@ const WIPED_KEY_HEX = '0'.repeat(64);
 const vaultKeyCache = new Map();
 
 export function shouldUseVaultKeyring(paths, env = process.env, runtime = detectRuntime(env)) {
-  if (paths?.useKeyring === false || env?.SWITCHER_KEY_STORE === 'file' || env?.SWITCHER_TOKEN_STORE === 'file') {
+  const useVaultKeyring = paths?.useVaultKeyring ?? paths?.useKeyring;
+  if (useVaultKeyring === false || env?.SWITCHER_KEY_STORE === 'file' || env?.SWITCHER_TOKEN_STORE === 'file') {
     return false;
   }
   if (runtime === 'win32' || runtime === 'darwin') return true;

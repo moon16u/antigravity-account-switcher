@@ -24,6 +24,7 @@ import {
   normalizeEmail,
   prepareSwitchJob,
   readActiveToken,
+  readLastSwitchResult,
   releaseSwitchLock,
   resolvePaths,
   sanitizeActiveState,
@@ -156,7 +157,11 @@ export function createMcpHandlers(options = {}) {
   const spawnWorker =
     options.spawnWorker ||
     ((jobPath, dataDir = paths.dataDir, workerEnv = env) =>
-      spawnDetachedWorker(WORKER_SCRIPT, jobPath, workerEnv, undefined, { dataDir, useKeyring: paths.useKeyring }));
+      spawnDetachedWorker(WORKER_SCRIPT, jobPath, workerEnv, undefined, {
+        dataDir,
+        useVaultKeyring: paths.useVaultKeyring,
+        useTokenKeyring: paths.useTokenKeyring,
+      }));
 
   async function resolveLiveContext() {
     const liveHub = await discoverHubFn(env, { appDataDir: paths.appDataDir }).catch(() => null);
@@ -225,6 +230,7 @@ export function createMcpHandlers(options = {}) {
         settings,
         inPlaceSwitchAvailable: inPlaceFeatureEnabled,
         quotaAlert: readQuotaAlertSnapshot(paths),
+        lastSwitchResult: readLastSwitchResult(paths),
         memoryUsage,
       });
     }

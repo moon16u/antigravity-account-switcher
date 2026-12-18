@@ -307,6 +307,28 @@ button:disabled {
   word-break: break-word;
 }
 
+.switch-result-banner {
+  margin: 10px 16px 4px;
+  border: 1px solid color-mix(in srgb, var(--sw-warning) 36%, var(--sw-card));
+  background: color-mix(in srgb, var(--sw-warning) 10%, var(--sw-card));
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.switch-result-message {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-size: var(--sw-text-ui);
+  color: var(--sw-fg);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
 /* Forms & Inputs */
 .inline-form {
   display: flex;

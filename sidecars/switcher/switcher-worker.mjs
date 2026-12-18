@@ -47,6 +47,7 @@ import {
   resolvePaths,
   SWITCH_JOB_LOCK_TTL_MS,
   transferSwitchLock,
+  writeLastSwitchResult,
 } from './vault.mjs';
 
 export { readRunInBackgroundSetting };
@@ -823,27 +824,86 @@ export async function resumeConversationAfterRelaunch(
   }
 }
 
+const WIN_NOTIFY_PYTHON =
+  "import ctypes, os; ctypes.windll.user32.MessageBoxW(0, os.environ.get('AGY_SWITCH_NOTIFY_BODY', ''), os.environ.get('AGY_SWITCH_NOTIFY_TITLE', ''), 0x30)";
+
+export function notifyWindowsSwitchFailure(code, env = process.env, { spawnFn = spawn } = {}) {
+  const title = 'Antigravity Account Switcher';
+  const body =
+    code === 'RELAUNCH_FAILED'
+      ? 'Account credentials were updated, but Antigravity did not relaunch automatically. Please open Antigravity manually.'
+      : code === 'KEYRING_CLEAR_FAILED'
+        ? 'Account switched, but Windows Credential Manager could not be cleared cleanly. Please verify the active account in Antigravity.'
+        : 'The last account switch encountered an issue. Please open Antigravity and check the Account Switcher panel.';
+  const notifyEnv = {
+    ...env,
+    AGY_SWITCH_NOTIFY_TITLE: title,
+    AGY_SWITCH_NOTIFY_BODY: body,
+  };
+  const home = homedir();
+  const cwd = existsSync(home) ? home : tmpdir();
+  const launch = (bin, args, onFail) => {
+    try {
+      const child = spawnFn(bin, args, {
+        detached: true,
+        stdio: 'ignore',
+        cwd,
+        env: notifyEnv,
+        windowsHide: true,
+      });
+      child?.on?.('error', () => {
+        if (onFail) onFail();
+      });
+      child?.unref?.();
+      return true;
+    } catch {
+      if (onFail) return onFail();
+      return false;
+    }
+  };
+  return launch('python', ['-c', WIN_NOTIFY_PYTHON], () =>
+    launch('py', ['-3', '-c', WIN_NOTIFY_PYTHON], null)
+  );
+}
+
 function logBestEffort(paths, message) {
   try { appendSwitchLog(paths, message); } catch {}
+}
+
+function recordLastSwitchResultBestEffort(paths, result) {
+  try { writeLastSwitchResult(paths, result); } catch {}
 }
 
 function assertSwitchLock(paths, lockToken) {
   if (lockToken && !ownsSwitchLock(paths, lockToken)) throw new Error('SWITCH_LOCK_LOST');
 }
 
-function applyJobCredentials(paths, job, validatedTokenRaw, targetMasked, effectiveEnv, runtime, dryRun) {
+function applyJobCredentials(paths, job, validatedTokenRaw, targetMasked, effectiveEnv, runtime, dryRun, tokenStoreOpts = {}) {
   if (job.mode === 'switch') {
-    const written = writeActiveTokenRaw(paths, validatedTokenRaw, effectiveEnv);
-    logBestEffort(paths, `TOKEN_WRITTEN target=${targetMasked} store=${written.target} keyringCleared=${written.keyringCleared ? 1 : 0}${dryRun ? ' DRY_RUN' : ''}`);
+    const written = writeActiveTokenRaw(paths, validatedTokenRaw, effectiveEnv, { runtime, ...(tokenStoreOpts || {}) });
+    const keyringState = written.keyringState || 'na';
+    const slot = written.slot || 'legacy';
+    logBestEffort(
+      paths,
+      `TOKEN_WRITTEN target=${targetMasked} store=${written.target} keyringCleared=${written.keyringCleared ? 1 : 0} keyringState=${keyringState} slot=${slot}${dryRun ? ' DRY_RUN' : ''}`
+    );
     if (job.syncOnboarding !== true) logBestEffort(paths, 'ONBOARDING_SYNC skipped=disabled');
     else if (!dryRun) {
       const sync = syncOnboardingLastLoginUsername(job.targetEmail, effectiveEnv, runtime);
       logBestEffort(paths, `ONBOARDING_SYNC updated=${sync.updated ? 1 : 0} reason=${sync.reason}`);
     }
-  } else if (job.mode === 'new-login') {
-    const removed = removeActiveTokenRaw(paths, effectiveEnv);
-    logBestEffort(paths, `TOKEN_REMOVED_FOR_NEW_LOGIN keyring=${removed.keyringRemoved ? 1 : 0} file=${removed.fileRemoved ? 1 : 0}${dryRun ? ' DRY_RUN' : ''}`);
+    return { written, keyringState, slot };
   }
+  if (job.mode === 'new-login') {
+    const removed = removeActiveTokenRaw(paths, effectiveEnv, { runtime, ...(tokenStoreOpts || {}) });
+    const keyringState = removed.keyringState || 'na';
+    logBestEffort(
+      paths,
+      `TOKEN_REMOVED_FOR_NEW_LOGIN keyring=${removed.keyringRemoved ? 1 : 0} keyringState=${keyringState} file=${removed.fileRemoved ? 1 : 0}${dryRun ? ' DRY_RUN' : ''}`
+    );
+    return { removed, keyringState, slot: 'legacy' };
+  }
+  return { keyringState: 'na', slot: 'legacy' };
 }
 
 async function probeBeforeDeadline(deadline, probe, maxProbeMs = 1200) {
@@ -929,6 +989,7 @@ export async function attemptInPlaceSwitch(paths, jobCtx, effectiveEnv, runtime,
     appendSwitchLog(paths, 'IN_PLACE_FALLBACK reason=AUTH_LOGOUT_FAILED');
     return { completed: false };
   }
+  let inPlaceKeyringState = 'na';
   try {
     logBestEffort(paths, 'IN_PLACE_AUTH_LOGOUT_OK');
     const pause = Number(jobCtx.relaunchPauseMs) || 0;
@@ -939,7 +1000,8 @@ export async function attemptInPlaceSwitch(paths, jobCtx, effectiveEnv, runtime,
     }
     const applyCredentialsFn = deps.applyCredentialsFn || applyJobCredentials;
     assertSwitchLock(paths, jobCtx.lockToken);
-    applyCredentialsFn(paths, jobCtx, jobCtx.validatedTokenRaw, jobCtx.targetMasked, effectiveEnv, runtime, false);
+    const credRes = applyCredentialsFn(paths, jobCtx, jobCtx.validatedTokenRaw, jobCtx.targetMasked, effectiveEnv, runtime, false, deps.tokenStoreOpts);
+    inPlaceKeyringState = credRes?.keyringState || 'na';
   } catch (err) {
     assertSwitchLock(paths, jobCtx.lockToken);
     logBestEffort(paths, 'IN_PLACE_CREDENTIAL_WRITE_FAILED');
@@ -1023,7 +1085,7 @@ export async function attemptInPlaceSwitch(paths, jobCtx, effectiveEnv, runtime,
           const resumeFn = deps.resumeFn || resumeConversationAfterRelaunch;
           await resumeFn(paths, jobCtx.resume, effectiveEnv, { previousHubPids: excluded, previousHubKeys: excludeHubKeys, verifiedHub: newHub, runtime, rpcFn });
         }
-        return { completed: true };
+        return { completed: true, keyringState: inPlaceKeyringState };
       }
       // Give other hubs a chance before rechecking accounts that may still be loading.
       rejectedPids.add(pid);
@@ -1117,7 +1179,7 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
 
   const targetMasked = maskEmail(job.targetEmail || '') || '-';
   const dryRun = effectiveEnv.SWITCHER_DRY_RUN === '1';
-  const runtime = detectRuntime(effectiveEnv);
+  const runtime = workerDeps.runtime || detectRuntime(effectiveEnv);
   const sleepFn = workerDeps.delayFn || delay;
   const delayMs =
     typeof job.delayMs === 'number' && Number.isSafeInteger(job.delayMs) && job.delayMs > 0
@@ -1155,13 +1217,45 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
     let inPlaceRes = null;
     if (job.inPlaceSwitch === true && (job.mode === 'switch' || job.mode === 'new-login')) {
       if (dryRun) {
-        applyJobCredentials(paths, job, validatedTokenRaw, targetMasked, effectiveEnv, runtime, true);
+        const dryCredRes = applyJobCredentials(paths, job, validatedTokenRaw, targetMasked, effectiveEnv, runtime, true, workerDeps.tokenStoreOpts);
         appendSwitchLog(paths, 'IN_PLACE_DRY_RUN');
+        recordLastSwitchResultBestEffort(paths, {
+          ok: true,
+          code: 'OK',
+          mode: job.mode,
+          targetMasked,
+          relaunchCode: 'IN_PLACE_DRY_RUN',
+          keyringState: dryCredRes?.keyringState || 'na',
+        });
         appendSwitchLog(paths, `DONE mode=${job.mode} DRY_RUN`);
         return;
       }
       inPlaceRes = await attemptInPlaceSwitch(paths, { ...job, validatedTokenRaw, targetMasked, lockToken }, effectiveEnv, runtime, workerDeps);
       if (inPlaceRes.completed) {
+        const inPlaceKeyringFailed =
+          (job.mode === 'switch' || job.mode === 'new-login') &&
+          runtime === 'win32' &&
+          inPlaceRes.keyringState === 'failed';
+        if (inPlaceKeyringFailed) {
+          logBestEffort(paths, `KEYRING_CLEAR_FAILED target=${targetMasked}`);
+          recordLastSwitchResultBestEffort(paths, {
+            ok: false,
+            code: 'KEYRING_CLEAR_FAILED',
+            mode: job.mode,
+            targetMasked,
+            relaunchCode: 'IN_PLACE_OK',
+            keyringState: 'failed',
+          });
+        } else {
+          recordLastSwitchResultBestEffort(paths, {
+            ok: true,
+            code: 'OK',
+            mode: job.mode,
+            targetMasked,
+            relaunchCode: 'IN_PLACE_OK',
+            keyringState: inPlaceRes.keyringState || 'na',
+          });
+        }
         logBestEffort(paths, `DONE mode=${job.mode} inPlace=1`);
         return;
       }
@@ -1170,6 +1264,24 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
     const stopFn = workerDeps.stopFn || stopAntigravityAndWait;
     const relaunchFn = workerDeps.relaunchFn || relaunchAntigravity;
     const resumeFn = workerDeps.resumeFn || resumeConversationAfterRelaunch;
+    const checkWinRunningFn =
+      workerDeps.checkWinRunningFn ||
+      (() => {
+        const { tasklistExe } = resolveWindowsTaskExecutables(effectiveEnv, runtime);
+        const excludePids = runtime === 'win32' ? [process.pid] : [];
+        return inspectWindowsAntigravity(tasklistExe, excludePids).totalCount > 0;
+      });
+    const pollWinProcessRunning = async (maxMs, intervalMs) => {
+      const deadline = Date.now() + Math.max(0, maxMs);
+      while (true) {
+        const running = await Promise.resolve().then(() => checkWinRunningFn()).catch(() => false);
+        if (running) return true;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return false;
+        await sleepFn(Math.min(Math.max(10, intervalMs), remaining));
+      }
+    };
+
     let stopInfo = {};
     if (!dryRun) {
       if (job.resume?.conversationId) {
@@ -1180,9 +1292,22 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
     }
 
     assertSwitchLock(paths, lockToken);
-    applyJobCredentials(paths, job, validatedTokenRaw, targetMasked, effectiveEnv, runtime, dryRun);
+    const applyCredentialsFn = workerDeps.applyCredentialsFn || applyJobCredentials;
+    const credRes =
+      applyCredentialsFn(paths, job, validatedTokenRaw, targetMasked, effectiveEnv, runtime, dryRun, workerDeps.tokenStoreOpts) ||
+      { keyringState: 'na' };
+    const keyringState = credRes.keyringState || 'na';
+    const keyringClearFailed =
+      !dryRun &&
+      (job.mode === 'switch' || job.mode === 'new-login') &&
+      runtime === 'win32' &&
+      keyringState === 'failed';
+    if (keyringClearFailed) {
+      logBestEffort(paths, `KEYRING_CLEAR_FAILED target=${targetMasked}`);
+    }
 
     let relaunchCode = '';
+    let relaunchFailed = false;
     if (!dryRun) {
       if (!inPlaceRes?.credentialsAlreadyApplied && typeof job.relaunchPauseMs === 'number' && Number.isFinite(job.relaunchPauseMs) && job.relaunchPauseMs > 0) {
         const pauseMs = Math.min(10_000, Math.round(job.relaunchPauseMs));
@@ -1191,7 +1316,75 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
       }
       relaunchCode = relaunchFn(effectiveEnv, runtime, stopInfo);
       appendSwitchLog(paths, relaunchCode);
-      if (job.resume?.conversationId && !String(relaunchCode).startsWith('RELAUNCH_SKIPPED')) {
+
+      if (
+        (runtime === 'win32' || runtime === 'wsl') &&
+        (relaunchCode === 'RELAUNCH_VBS_OK' || relaunchCode === 'RELAUNCH_CUSTOM_VBS_OK')
+      ) {
+        const pollMs = workerDeps.relaunchPollMs ?? 500;
+        const verifiedVbs = await pollWinProcessRunning(workerDeps.relaunchVerifyMs ?? 6000, pollMs);
+        if (verifiedVbs) {
+          appendSwitchLog(paths, 'RELAUNCH_VERIFIED source=vbs');
+        } else {
+          appendSwitchLog(paths, 'RELAUNCH_VBS_NO_PROCESS_FALLBACK');
+          relaunchCode = relaunchFn(effectiveEnv, runtime, { ...stopInfo, skipVbs: true });
+          appendSwitchLog(paths, relaunchCode);
+          if (String(relaunchCode).startsWith('RELAUNCH_SKIPPED')) {
+            relaunchFailed = true;
+            appendSwitchLog(paths, 'RELAUNCH_FAILED reason=NO_PROCESS_AFTER_FALLBACK');
+          } else {
+            const verifiedFallback = await pollWinProcessRunning(workerDeps.relaunchFallbackVerifyMs ?? 5000, pollMs);
+            if (verifiedFallback) {
+              appendSwitchLog(paths, 'RELAUNCH_VERIFIED source=exe_fallback');
+            } else {
+              relaunchFailed = true;
+              appendSwitchLog(paths, 'RELAUNCH_FAILED reason=NO_PROCESS_AFTER_FALLBACK');
+            }
+          }
+        }
+      } else if (String(relaunchCode).startsWith('RELAUNCH_SKIPPED')) {
+        relaunchFailed = true;
+        appendSwitchLog(paths, `RELAUNCH_FAILED reason=${relaunchCode}`);
+      }
+
+      if (relaunchFailed) {
+        recordLastSwitchResultBestEffort(paths, {
+          ok: false,
+          code: 'RELAUNCH_FAILED',
+          mode: job.mode,
+          targetMasked,
+          relaunchCode,
+          keyringState,
+        });
+        if (runtime === 'win32') {
+          try {
+            const notifyFn = workerDeps.notifyFailureFn || notifyWindowsSwitchFailure;
+            notifyFn('RELAUNCH_FAILED', effectiveEnv);
+          } catch {
+            // Best-effort desktop notification; never block lock release
+          }
+        }
+      } else if (keyringClearFailed) {
+        recordLastSwitchResultBestEffort(paths, {
+          ok: false,
+          code: 'KEYRING_CLEAR_FAILED',
+          mode: job.mode,
+          targetMasked,
+          relaunchCode,
+          keyringState: 'failed',
+        });
+      } else {
+        recordLastSwitchResultBestEffort(paths, {
+          ok: true,
+          code: 'OK',
+          mode: job.mode,
+          targetMasked,
+          relaunchCode,
+          keyringState,
+        });
+      }
+
+      if (job.resume?.conversationId && !relaunchFailed && !String(relaunchCode).startsWith('RELAUNCH_SKIPPED')) {
         await resumeFn(paths, job.resume, effectiveEnv, {
           previousHubPids,
           previousHubKeys,
@@ -1199,10 +1392,28 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
           runtime,
         });
       }
+    } else {
+      recordLastSwitchResultBestEffort(paths, {
+        ok: true,
+        code: 'OK',
+        mode: job.mode,
+        targetMasked,
+        relaunchCode: 'DRY_RUN',
+        keyringState,
+      });
     }
     appendSwitchLog(paths, `DONE mode=${job.mode}${dryRun ? ' DRY_RUN' : ''}`);
   } catch (err) {
-    logBestEffort(paths, `ERROR mode=${job.mode} code=${err?.message || 'UNKNOWN'}`);
+    const errCode = String(err?.message || 'UNKNOWN');
+    recordLastSwitchResultBestEffort(paths, {
+      ok: false,
+      code: errCode,
+      mode: job.mode,
+      targetMasked,
+      relaunchCode: '',
+      keyringState: 'na',
+    });
+    logBestEffort(paths, `ERROR mode=${job.mode} code=${errCode}`);
     throw err;
   }
 }

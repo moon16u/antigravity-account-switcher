@@ -5,6 +5,7 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const USAGE_EXPAND_REFRESH_MS = 10_000;
   const SWITCH_MEMORY_MAX_AGE_MS = 5_000;
+  const SWITCH_RESULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const GUARD_TOGGLES = [
     ['guard-watch-weekly', 'watchWeekly', true],
     ['guard-watch-5h', 'watch5h', true],
@@ -179,6 +180,11 @@
       noticeGuardCooldown: '高级设置保护中，请 {sec} 秒后再试',
       noticeGuardCooldownFallback: '高级设置保护中，请稍后再试',
       errGuardSave: '无法更新高级设置',
+      switchResultKeyringClearFailed: '上次切换（{target}）时未能确认清理 Windows 凭据管理器，如当前仍停留在旧账号，请检查安全软件拦截或重新切换。',
+      switchResultRelaunchFailed: '上次切换已更新凭证，但未能自动重开 Antigravity，请查看日志并确认路径配置。',
+      switchResultLsStillRunning: '上次切换因本地 language_server 未能及时退出而中止，请稍后重试。',
+      switchResultGenericFailed: '上次切换未能顺利完成（{code}），请展开下方「最近切换日志」查看详情。',
+      switchResultDismissBtn: '知道了',
     },
     en: {
       pageTitle: 'Account Switcher',
@@ -324,6 +330,11 @@
       noticeGuardCooldown: 'Advanced Settings cooling down — please try again in {sec}s',
       noticeGuardCooldownFallback: 'Advanced Settings cooling down — please try again shortly',
       errGuardSave: 'Could not update advanced settings',
+      switchResultKeyringClearFailed: 'The last switch ({target}) could not confirm clearing Windows Credential Manager. If the previous account is still active, check security software or retry switching.',
+      switchResultRelaunchFailed: 'Credentials were updated on the last switch, but Antigravity did not relaunch automatically. Check Recent Switch Logs to inspect the relaunch path.',
+      switchResultLsStillRunning: 'The last switch aborted because the local language_server did not exit in time. Please try again.',
+      switchResultGenericFailed: 'The last switch did not complete cleanly ({code}). Expand "Recent Switch Logs" below for details.',
+      switchResultDismissBtn: 'Dismiss',
     },
   };
 
@@ -1147,6 +1158,49 @@
     smartSwitch.classList.toggle('hidden', !accounts.some((acc) => !acc.isActive));
     smartSwitch.disabled = switching || state.selectingBackup;
     el('add-account-btn').disabled = switching;
+
+    renderSwitchResultBanner(data, switching);
+  }
+
+  function renderSwitchResultBanner(data, switching) {
+    const banner = el('switch-result-banner');
+    const msgEl = el('switch-result-message');
+    const dismissBtn = el('switch-result-dismiss');
+    if (!banner || !msgEl || !dismissBtn) return;
+
+    const result = data?.lastSwitchResult;
+    const atMs = result?.at ? Date.parse(result.at) : NaN;
+    const isFreshFailure = Boolean(
+      result &&
+      result.ok === false &&
+      Number.isFinite(atMs) &&
+      Date.now() - atMs <= SWITCH_RESULT_MAX_AGE_MS
+    );
+
+    if (!isFreshFailure) {
+      banner.className = 'switch-result-banner hidden';
+      msgEl.textContent = '';
+      dismissBtn.disabled = true;
+      return;
+    }
+
+    const code = String(result.code || 'UNKNOWN');
+    const target = result.targetMasked || '-';
+    let text = '';
+    if (code === 'KEYRING_CLEAR_FAILED') {
+      text = t('switchResultKeyringClearFailed', { target });
+    } else if (code === 'RELAUNCH_FAILED') {
+      text = t('switchResultRelaunchFailed', { target });
+    } else if (code === 'LS_STILL_RUNNING') {
+      text = t('switchResultLsStillRunning', { target });
+    } else {
+      text = t('switchResultGenericFailed', { code });
+    }
+
+    banner.className = 'switch-result-banner';
+    msgEl.textContent = text;
+    dismissBtn.textContent = t('switchResultDismissBtn');
+    dismissBtn.disabled = Boolean(switching);
   }
 
   function updateAccountTier(item, tierName) {
@@ -2062,6 +2116,12 @@
       openSwitchConfirmation({ type: 'new-login' });
     });
     el('smart-switch-btn').addEventListener('click', () => void selectSmartSwitch());
+    const switchResultDismiss = el('switch-result-dismiss');
+    if (switchResultDismiss) {
+      switchResultDismiss.addEventListener('click', () => {
+        void executeAction(() => apiPost('/api/switch-result/dismiss', { revealEmails: state.revealEmails }));
+      });
+    }
 
     for (const button of el('guard-settings-form').querySelectorAll('.info-tip-btn')) {
       button.replaceChildren(createIcon('info'));

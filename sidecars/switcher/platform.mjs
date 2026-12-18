@@ -291,8 +291,19 @@ export function syncOnboardingLastLoginUsername(
     return { updated: false, reason: 'NO_PRIOR_ACCEPTANCE' };
   }
 
+  const isGcpTos =
+    obj['agy.onboarding.lastLoginIsGcpTos'] === 'true' ||
+    obj['agy.onboarding.lastLoginIsGcpTos'] === true ||
+    obj['jetski.onboarding.lastLoginIsGcpTos'] === 'true' ||
+    obj['jetski.onboarding.lastLoginIsGcpTos'] === true;
+  if (isGcpTos) {
+    return { updated: false, reason: 'GCP_TOS_PRESERVED' };
+  }
+
   obj['agy.onboarding.lastLoginUsername'] = cleanEmail;
-  obj['agy.onboarding.lastLoginIsGcpTos'] = 'false';
+  if (!Object.prototype.hasOwnProperty.call(obj, 'agy.onboarding.lastLoginIsGcpTos')) {
+    obj['agy.onboarding.lastLoginIsGcpTos'] = 'false';
+  }
   delete obj['jetski.onboarding.lastLoginUsername'];
   delete obj['jetski.onboarding.lastLoginIsGcpTos'];
 
@@ -395,11 +406,16 @@ export function spawnDetachedWorker(
   jobPath,
   env = process.env,
   runtime = detectRuntime(env),
-  { dataDir = '', useKeyring } = {}
+  { dataDir = '', useKeyring, useVaultKeyring, useTokenKeyring } = {}
 ) {
   const childEnv = { ...env };
   if (dataDir) childEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR = dataDir;
-  if (useKeyring === false) childEnv.SWITCHER_KEY_STORE = 'file';
+  if (useVaultKeyring === false || (useVaultKeyring === undefined && useKeyring === false)) {
+    childEnv.SWITCHER_KEY_STORE = 'file';
+  }
+  if (useTokenKeyring === false) {
+    childEnv.SWITCHER_TOKEN_STORE = 'file';
+  }
   const windowsHide = runtime === 'win32';
   const tailArgs = dataDir ? [jobPath, dataDir] : [jobPath];
 
@@ -438,22 +454,30 @@ export function spawnDetachedWorker(
   return waitForWorkerLaunch(child);
 }
 
-export function relaunchAntigravity(env = process.env, runtime = detectRuntime(env), { capturedLinuxExe = '' } = {}) {
+export function relaunchAntigravity(
+  env = process.env,
+  runtime = detectRuntime(env),
+  { capturedLinuxExe = '', skipVbs = false } = {}
+) {
   const dirs = resolveWindowsDirs(env, runtime);
   const childEnv = buildRelaunchEnv(env);
   const custom = String(env?.ANTIGRAVITY_SWITCHER_RELAUNCH_EXE || '').trim();
 
   if (custom && isRegularNonSymlink(custom)) {
-    if ((runtime === 'win32' || runtime === 'wsl') && custom.toLowerCase().endsWith('.vbs')) {
-      const wscript = runtime === 'win32' ? join(dirs.system32, 'wscript.exe') : `${WSL_SYSTEM32}/wscript.exe`;
-      const arg = runtime === 'wsl' ? wslPathToWinPath(custom) : custom;
-      if (existsSync(wscript)) {
-        detachChild(wscript, [arg], { windowsHide: false, env: childEnv });
-        return 'RELAUNCH_CUSTOM_VBS_OK';
+    const isCustomVbs = (runtime === 'win32' || runtime === 'wsl') && custom.toLowerCase().endsWith('.vbs');
+    if (isCustomVbs) {
+      if (!skipVbs) {
+        const wscript = runtime === 'win32' ? join(dirs.system32, 'wscript.exe') : `${WSL_SYSTEM32}/wscript.exe`;
+        const arg = runtime === 'wsl' ? wslPathToWinPath(custom) : custom;
+        if (existsSync(wscript)) {
+          detachChild(wscript, [arg], { windowsHide: false, env: childEnv });
+          return 'RELAUNCH_CUSTOM_VBS_OK';
+        }
       }
+    } else {
+      detachChild(custom, [], { windowsHide: false, env: childEnv });
+      return 'RELAUNCH_CUSTOM_EXE_OK';
     }
-    detachChild(custom, [], { windowsHide: false, env: childEnv });
-    return 'RELAUNCH_CUSTOM_EXE_OK';
   }
 
   if (runtime === 'win32' || runtime === 'wsl') {
@@ -466,7 +490,7 @@ export function relaunchAntigravity(env = process.env, runtime = detectRuntime(e
         : dirs.appDataWsl
           ? `${dirs.appDataWsl}/Antigravity/launch-env-proxy.vbs`
           : '';
-    if (vbsPath && isRegularNonSymlink(vbsPath) && existsSync(wscript)) {
+    if (!skipVbs && vbsPath && isRegularNonSymlink(vbsPath) && existsSync(wscript)) {
       const vbsWinArg = runtime === 'wsl' ? wslPathToWinPath(vbsPath) : vbsPath;
       detachChild(wscript, [vbsWinArg], { windowsHide: false, env: childEnv });
       return 'RELAUNCH_VBS_OK';

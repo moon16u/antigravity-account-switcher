@@ -402,7 +402,7 @@ test('vault key migration verifies read-back before removing the legacy key and 
     const entry = read();
     return { ...entry, keyHex: entry.keyHex.toUpperCase() };
   };
-  const keyringPaths = { ...paths, useKeyring: true };
+  const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
   const opts = { runtime: 'win32', keyBackend, useCache: true };
   t.after(clearVaultKeyCache);
 
@@ -431,7 +431,7 @@ test('a second process rechecks the keyring after another process migrates the e
     }
     return entry;
   };
-  const keyringPaths = { ...paths, useKeyring: true };
+  const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
   const opts = { runtime: 'win32', keyBackend };
   assert.equal(loadVault(keyringPaths, {}, opts).accounts[0].id, account.id);
   assert.equal(keyBackend.reads, 2);
@@ -456,7 +456,7 @@ test('failed keyring writes and failed read-back verification preserve the legac
         const read = keyBackend.read.bind(keyBackend);
         keyBackend.read = () => keyBackend.writes.length ? { ok: false } : read();
       }
-      const keyringPaths = { ...paths, useKeyring: true };
+      const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
       const opts = { runtime: 'win32', keyBackend, useCache: true };
       t.after(clearVaultKeyCache);
 
@@ -475,7 +475,7 @@ test('fresh vault keeps a verified key in the keyring and falls back to a secure
   for (const mode of ['verified', 'blocked', 'unverified', 'concurrent file']) {
     await t.test(mode, (t) => {
       const { paths } = makeSandbox(t);
-      const keyringPaths = { ...paths, useKeyring: true };
+      const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
       const keyBackend = mockVaultKeyring();
       const existingHex = 'c7'.repeat(32);
       if (mode === 'blocked') keyBackend.read = () => ({ ok: false });
@@ -507,7 +507,7 @@ test('fresh vault keeps a verified key in the keyring and falls back to a secure
 test('vault key cache avoids repeated backend reads and never exposes the cached key through metadata', (t) => {
   const { paths } = makeSandbox(t);
   const env = { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/test-bus' };
-  const keyringPaths = { ...paths, useKeyring: true };
+  const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
   const keyHex = '2d'.repeat(32);
   const keyBackend = mockVaultKeyring(keyHex);
   const opts = { keyBackend, useCache: true };
@@ -546,7 +546,7 @@ test('vault key conflicts preserve the legacy file and select the key that opens
       const keyBackend = mockVaultKeyring(keyringHex);
       keyBackend.name = keyringHex;
       const opts = { runtime: 'win32', keyBackend, useCache: true };
-      const keyringPaths = { ...paths, useKeyring: true };
+      const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
       t.after(clearVaultKeyCache);
 
       assert.equal(loadVault(keyringPaths, {}, opts).accounts[0].id, account.id);
@@ -1491,18 +1491,34 @@ test('token-store: OS keyring & Windows cmdkey routing, cmdkey invocation, and m
   assert.equal(WIN_CRED_TARGET, 'gemini:antigravity');
   assert.equal(WIN_CRED_TARGET_LEGACY, 'LegacyGeneric:target=gemini:antigravity');
 
-  // clearWindowsKeyringEntry tries LegacyGeneric:target=gemini:antigravity first, then gemini:antigravity fallback without PowerShell
+  // clearWindowsKeyringEntry tries CredDeleteW via Python/PowerShell first, then falls back to cmdkey.exe across all 4 targets
+  const winApiCalls = [];
+  const clearedByWinApi = clearWindowsKeyringEntry(
+    { SystemRoot: 'C:\\Windows' },
+    {
+      execFn: (bin, args, opts) => {
+        winApiCalls.push({ bin, args, opts });
+        if (bin === 'python') return 'CRED_CLEAR_RESULT:deleted=1:failed=0\r\n';
+        throw new Error('unexpected fallback');
+      },
+    }
+  );
+  assert.equal(clearedByWinApi, true);
+  assert.equal(winApiCalls.length, 1);
+  assert.equal(winApiCalls[0].bin, 'python');
+
   const cmdCalls = [];
   const clearedOk = clearWindowsKeyringEntry(
     { SystemRoot: 'C:\\Windows' },
     {
       execFn: (bin, args, opts) => {
+        if (!String(bin).endsWith('cmdkey.exe')) throw new Error('interpreter unavailable');
         cmdCalls.push({ bin, args, opts });
       },
     }
   );
   assert.equal(clearedOk, true);
-  assert.equal(cmdCalls.length, 1);
+  assert.equal(cmdCalls.length, 4);
   assert.equal(cmdCalls[0].bin, join('C:\\Windows', 'System32', 'cmdkey.exe'));
   assert.deepEqual(cmdCalls[0].args, [`/delete:${WIN_CRED_TARGET_LEGACY}`]);
   assert.equal(cmdCalls[0].opts.windowsHide, true);
@@ -1512,6 +1528,7 @@ test('token-store: OS keyring & Windows cmdkey routing, cmdkey invocation, and m
     { SystemRoot: 'C:\\Windows' },
     {
       execFn: (bin, args, opts) => {
+        if (!String(bin).endsWith('cmdkey.exe')) throw new Error('interpreter unavailable');
         fallbackCalls.push({ bin, args, opts });
         if (args[0] === `/delete:${WIN_CRED_TARGET_LEGACY}`) {
           throw new Error('Element not found');
@@ -1520,7 +1537,7 @@ test('token-store: OS keyring & Windows cmdkey routing, cmdkey invocation, and m
     }
   );
   assert.equal(clearedFallback, true);
-  assert.equal(fallbackCalls.length, 2);
+  assert.equal(fallbackCalls.length, 4);
   assert.deepEqual(fallbackCalls[0].args, [`/delete:${WIN_CRED_TARGET_LEGACY}`]);
   assert.deepEqual(fallbackCalls[1].args, [`/delete:${WIN_CRED_TARGET}`]);
 
@@ -1529,13 +1546,14 @@ test('token-store: OS keyring & Windows cmdkey routing, cmdkey invocation, and m
     { SystemRoot: 'C:\\Windows' },
     {
       execFn: (bin, args) => {
+        if (!String(bin).endsWith('cmdkey.exe')) throw new Error('interpreter unavailable');
         missCalls.push({ bin, args });
         throw new Error('Element not found');
       },
     }
   );
   assert.equal(clearedMiss, false);
-  assert.equal(missCalls.length, 2);
+  assert.equal(missCalls.length, 4);
 
   // macOS Keychain secret decoding: raw JSON, go-keyring-base64, hex-encoded JSON & hex-encoded base64
   assert.equal(decodeMacKeychainSecret('  {"a":1} \n'), '{"a":1}');
@@ -1610,7 +1628,7 @@ test('Windows credential readers stop on an explicit result and fall back only o
 
 test('Windows state reads stay file-only and only explicit actions can read a missing token from the keyring', (t) => {
   const { paths } = makeSandbox(t);
-  const keyringPaths = { ...paths, useKeyring: true };
+  const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
   const absent = { present: false, raw: '', source: 'none' };
   let calls = 0;
   let raw = makeSampleToken('windows@example.com');
@@ -1643,7 +1661,7 @@ test('Windows state reads stay file-only and only explicit actions can read a mi
 
 test('Windows capture distinguishes a blocked read from a missing account and saves a keyring token', (t) => {
   const { paths } = makeSandbox(t);
-  const keyringPaths = { ...paths, useKeyring: true };
+  const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
   const capture = result => captureCurrentAccount(keyringPaths, {
     env: {}, tokenStoreOpts: { runtime: 'win32', winKeyringRead: () => result }, keyStoreOpts: { runtime: 'linux' },
   });
@@ -1660,7 +1678,7 @@ test('Windows capture distinguishes a blocked read from a missing account and sa
 
 test('Windows new-login backs up the keyring session before restart', (t) => {
   const { paths } = makeSandbox(t);
-  const keyringPaths = { ...paths, useKeyring: true };
+  const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
   const prepare = result => prepareSwitchJob(keyringPaths, {
     mode: 'new-login', env: {}, tokenStoreOpts: { runtime: 'win32', winKeyringRead: () => result },
     keyStoreOpts: { runtime: 'linux' },
@@ -1690,14 +1708,14 @@ test('token-store: Windows cmdkey clear + file handoff and Darwin/Linux keyring 
   let winClearCalls = 0;
   const winToken = makeSampleToken('win-user@example.com', '1//win-refresh-000');
   const wWin = writeActiveTokenRaw(paths, winToken, {}, { runtime: 'win32', winKeyringClear: () => ++winClearCalls > 0 });
-  assert.deepEqual(wWin, { target: 'file', keyringCleared: true });
+  assert.deepEqual(wWin, { target: 'file', keyringCleared: true, keyringState: 'cleared', slot: 'legacy' });
   assert.equal(winClearCalls, 1);
   const rWin = readActiveTokenRaw(paths, {}, { runtime: 'win32' });
   assert.equal(rWin.present, true);
   assert.equal(rWin.source, 'file');
   assert.equal(rWin.raw, winToken);
   const rmWin = removeActiveTokenRaw(paths, {}, { runtime: 'win32', winKeyringClear: () => ++winClearCalls > 0 });
-  assert.deepEqual(rmWin, { keyringRemoved: true, fileRemoved: true });
+  assert.deepEqual(rmWin, { keyringRemoved: true, keyringState: 'cleared', fileRemoved: true });
   assert.equal(winClearCalls, 2);
   assert.equal(existsSync(paths.tokenPath), false);
 
@@ -1725,7 +1743,7 @@ test('token-store: Windows cmdkey clear + file handoff and Darwin/Linux keyring 
 
   const nextToken = makeSampleToken('next@example.com', '1//next-refresh-333');
   const wMac = writeActiveTokenRaw(paths, nextToken, {}, { runtime: 'darwin', keyringBackend: backend });
-  assert.deepEqual(wMac, { target: 'keyring', keyringCleared: false });
+  assert.deepEqual(wMac, { target: 'keyring', keyringCleared: false, keyringState: 'na', slot: 'legacy' });
   assert.equal(existsSync(paths.tokenPath), false);
   assert.equal(keyringValue, nextToken);
 
@@ -1737,7 +1755,7 @@ test('token-store: Windows cmdkey clear + file handoff and Darwin/Linux keyring 
     { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
     { runtime: 'linux', keyringBackend: backend }
   );
-  assert.deepEqual(wLinux, { target: 'file', keyringCleared: true });
+  assert.deepEqual(wLinux, { target: 'file', keyringCleared: true, keyringState: 'cleared', slot: 'legacy' });
   assert.equal(keyringValue, '');
   const rLinux = readActiveTokenRaw(
     paths,
@@ -1750,7 +1768,7 @@ test('token-store: Windows cmdkey clear + file handoff and Darwin/Linux keyring 
   failWrite = false;
   keyringValue = makeSampleToken('both@example.com', '1//both-555');
   const rmMac = removeActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: backend });
-  assert.deepEqual(rmMac, { keyringRemoved: true, fileRemoved: true });
+  assert.deepEqual(rmMac, { keyringRemoved: true, keyringState: 'na', fileRemoved: true });
   assert.equal(keyringValue, '');
   assert.equal(existsSync(paths.tokenPath), false);
 });

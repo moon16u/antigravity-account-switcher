@@ -24,6 +24,7 @@ export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 export const SWITCH_JOB_LOCK_TTL_MS = 180_000;
 const MAX_LOG_BYTES = 256 * 1024;
 const MAX_SWITCH_LOCK_BYTES = 4096;
+const MAX_LAST_SWITCH_RESULT_BYTES = 4096;
 const MAX_SWITCH_LOCK_AGE_MS = 10 * 60_000;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -53,6 +54,11 @@ export function readSafeJsonFile(filePath, maxBytes) {
 export function resolvePaths(env = process.env, overrides = {}) {
   const geminiDir = resolve(overrides.geminiDir || env?.ANTIGRAVITY_GEMINI_DIR || join(homedir(), '.gemini'));
   const tokenPath = resolve(overrides.tokenPath || join(geminiDir, 'jetski-standalone-oauth-token'));
+  const unifiedTokenPath = `${tokenPath}-unified`;
+  const unifiedSessionFlagPaths = [
+    join(geminiDir, 'antigravity-unified-session'),
+    `${tokenPath}-unified-session`,
+  ];
   const appDataDir = resolve(env?.ANTIGRAVITY_APP_DATA_DIR || join(geminiDir, 'antigravity'));
   const sidecarDataDir = join(appDataDir, 'sidecar_data', 'antigravity-account-switcher', 'switcher', 'data');
 
@@ -87,19 +93,29 @@ export function resolvePaths(env = process.env, overrides = {}) {
   const quotaSnapshotsPath = assertInsideDir(dataDir, join(dataDir, 'quota-snapshots.json'));
   const quotaTriggerPath = assertInsideDir(dataDir, join(dataDir, 'quota-refresh-trigger.json'));
   const hookStatePath = assertInsideDir(dataDir, join(dataDir, 'hook-alert-state.json'));
-  const useKeyring = !(
+  const lastSwitchResultPath = assertInsideDir(dataDir, join(dataDir, 'last-switch-result.json'));
+  const useTokenKeyring = !(
     Boolean(overrides.tokenPath) ||
     Boolean(overrides.geminiDir) ||
-    Boolean(overrides.dataDir) ||
     Boolean(env?.ANTIGRAVITY_GEMINI_DIR) ||
-    env?.SWITCHER_TOKEN_STORE === 'file' ||
-    env?.SWITCHER_KEY_STORE === 'file'
+    env?.SWITCHER_TOKEN_STORE === 'file'
   );
+  const useVaultKeyring = !(
+    Boolean(overrides.dataDir) ||
+    Boolean(overrides.geminiDir) ||
+    Boolean(overrides.tokenPath) ||
+    Boolean(env?.ANTIGRAVITY_GEMINI_DIR) ||
+    env?.SWITCHER_KEY_STORE === 'file' ||
+    env?.SWITCHER_TOKEN_STORE === 'file'
+  );
+  const useKeyring = useVaultKeyring;
 
   return {
     geminiDir,
     appDataDir,
     tokenPath,
+    unifiedTokenPath,
+    unifiedSessionFlagPaths,
     dataDir,
     keyPath,
     vaultPath,
@@ -112,6 +128,9 @@ export function resolvePaths(env = process.env, overrides = {}) {
     quotaSnapshotsPath,
     quotaTriggerPath,
     hookStatePath,
+    lastSwitchResultPath,
+    useTokenKeyring,
+    useVaultKeyring,
     useKeyring,
   };
 }
@@ -555,7 +574,15 @@ export function loadVault(paths, env = process.env, keyStoreOpts = {}) {
   }
   const key = getOrCreateKey(paths, env, keyStoreOpts);
   const envelope = JSON.parse(readFileSync(paths.vaultPath, 'utf8'));
-  const vault = decryptPayload(envelope, key);
+  let vault;
+  try {
+    vault = decryptPayload(envelope, key);
+  } catch (err) {
+    if (err?.message === 'INVALID_ENCRYPTED_ENVELOPE' || err?.message === 'CORRUPT_VAULT') {
+      throw err;
+    }
+    throw new Error('VAULT_DECRYPT_FAILED', { cause: err });
+  }
   if (!vault || vault.version !== 1 || !Array.isArray(vault.accounts)) {
     throw new Error('CORRUPT_VAULT');
   }
@@ -1025,4 +1052,75 @@ export function readRecentLogs(paths, maxLines = 30) {
   }
   const lines = readFileSync(paths.logPath, 'utf8').split('\n').filter(Boolean);
   return lines.slice(-Math.max(1, Math.min(200, maxLines)));
+}
+
+const VALID_SWITCH_MODES = new Set(['switch', 'new-login', 'restart']);
+const VALID_KEYRING_STATES = new Set(['cleared', 'absent', 'failed', 'na', '']);
+
+function sanitizeResultToken(value, maxLen = 64) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen);
+}
+
+function sanitizeLastSwitchResult(raw, { defaultNow = false } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const ok = Boolean(raw.ok);
+  const rawCode = sanitizeResultToken(raw.code, 64).replace(/[^A-Za-z0-9_:-]/g, '');
+  const code = rawCode || (ok ? 'OK' : 'UNKNOWN');
+  const mode = VALID_SWITCH_MODES.has(raw.mode) ? raw.mode : '';
+  const targetMasked = sanitizeResultToken(raw.targetMasked, 128);
+  const relaunchCode = sanitizeResultToken(raw.relaunchCode, 64).replace(/[^A-Za-z0-9_:-]/g, '');
+  const rawKeyringState = sanitizeResultToken(raw.keyringState, 32).toLowerCase();
+  const keyringState = VALID_KEYRING_STATES.has(rawKeyringState) ? rawKeyringState : 'na';
+  const rawAt = typeof raw.at === 'string' ? raw.at.trim() : '';
+  const parsedAt = rawAt ? Date.parse(rawAt) : NaN;
+  const at = Number.isFinite(parsedAt)
+    ? new Date(parsedAt).toISOString()
+    : defaultNow
+      ? new Date().toISOString()
+      : '';
+  return { ok, code, mode, targetMasked, relaunchCode, keyringState, at };
+}
+
+function resolveLastSwitchResultPath(paths) {
+  return assertInsideDir(paths.dataDir, paths.lastSwitchResultPath || join(paths.dataDir, 'last-switch-result.json'));
+}
+
+export function writeLastSwitchResult(paths, result) {
+  const target = resolveLastSwitchResultPath(paths);
+  ensureSecureDir(paths.dataDir);
+  const sanitized = sanitizeLastSwitchResult(result, { defaultNow: true }) || {
+    ok: false,
+    code: 'UNKNOWN',
+    mode: '',
+    targetMasked: '',
+    relaunchCode: '',
+    keyringState: 'na',
+    at: new Date().toISOString(),
+  };
+  atomicWriteFile(target, JSON.stringify(sanitized, null, 2) + '\n', 0o600);
+  return sanitized;
+}
+
+export function readLastSwitchResult(paths) {
+  const target = resolveLastSwitchResultPath(paths);
+  const raw = readSafeJsonFile(target, MAX_LAST_SWITCH_RESULT_BYTES);
+  if (!raw || typeof raw.ok !== 'boolean' || typeof raw.code !== 'string') {
+    return null;
+  }
+  return sanitizeLastSwitchResult(raw, { defaultNow: false });
+}
+
+export function clearLastSwitchResult(paths) {
+  const target = resolveLastSwitchResultPath(paths);
+  if (!assertNotSymlink(target)) {
+    return false;
+  }
+  try {
+    unlinkSync(target);
+    return true;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
 }

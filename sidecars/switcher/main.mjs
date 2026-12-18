@@ -23,6 +23,7 @@ import {
   acquireSwitchLock,
   appendSwitchLog,
   captureCurrentAccount,
+  clearLastSwitchResult,
   ensureSecureDir,
   getVaultKeySource,
   isSwitchLockActive,
@@ -31,6 +32,7 @@ import {
   normalizeEmail,
   prepareSwitchJob,
   readActiveToken,
+  readLastSwitchResult,
   readRecentLogs,
   releaseSwitchLock,
   removeAccount,
@@ -68,6 +70,7 @@ const ERROR_MESSAGES = Object.freeze({
   UNSAFE_DIR_TYPE: '检测到不安全的符号链接目录，已拒绝操作。',
   PATH_OUTSIDE_BOUNDARY: '路径越界，已拒绝操作。',
   INVALID_ENCRYPTED_ENVELOPE: '密钥库格式校验失败，请检查数据目录完整性。',
+  VAULT_DECRYPT_FAILED: '无法解密本地账号库（系统凭据库主密钥可能因换机或重装系统而不匹配）。请删除旧的 vault.enc.json 后通过官方登录重新保存账号。',
   CORRUPT_VAULT: '密钥库已损坏或无法解密。',
   INVALID_KEY_FILE: '密钥文件损坏，无法解锁账号库。',
   UPDATE_CHECK_NETWORK_ERROR: '连接 GitHub 检查更新失败，请检查网络或代理设置后重试。',
@@ -182,7 +185,11 @@ export async function createApp(options = {}) {
   const spawnWorker =
     options.spawnWorker ||
     ((jobPath, dataDir, workerEnv) =>
-      spawnDetachedWorker(WORKER_SCRIPT, jobPath, workerEnv, undefined, { dataDir, useKeyring: paths.useKeyring }));
+      spawnDetachedWorker(WORKER_SCRIPT, jobPath, workerEnv, undefined, {
+        dataDir,
+        useVaultKeyring: paths.useVaultKeyring,
+        useTokenKeyring: paths.useTokenKeyring,
+      }));
   const readLimit = createRateLimiter(options.readLimit ?? 60, 60_000);
   const writeLimit = createRateLimiter(options.writeLimit ?? 10, 60_000);
   const settingsLimit = createRateLimiter(options.settingsLimit ?? 25, 60_000);
@@ -319,6 +326,7 @@ export async function createApp(options = {}) {
       memoryUsage,
       pluginVersion: runningPluginVersion,
       quotaAlert: readQuotaAlertSnapshot(paths),
+      lastSwitchResult: readLastSwitchResult(paths),
       switching: isSwitchLockActive(paths),
     };
   }
@@ -709,6 +717,23 @@ export async function createApp(options = {}) {
   app.api('/api/accounts/switch', (data) => triggerSwitch('switch', data?.id, data?.force), 'POST');
   app.api('/api/accounts/new-login', (data) => triggerSwitch('new-login', '', data?.force), 'POST');
   app.api('/api/app/restart', (data) => triggerSwitch('restart', '', data?.force), 'POST');
+
+  app.api(
+    '/api/switch-result/dismiss',
+    async (data) => {
+      const blocked = requireSecurityGate(writeLimit);
+      if (blocked) return blocked;
+      try {
+        clearLastSwitchResult(paths);
+        const state = await buildStatePayload({ revealEmails: Boolean(data?.revealEmails) });
+        return jsonResponse(state);
+      } catch (err) {
+        const mapped = mapError(err);
+        return jsonResponse({ error: mapped.error }, mapped.status);
+      }
+    },
+    'POST'
+  );
 
   app.api(
     '/api/update/check',

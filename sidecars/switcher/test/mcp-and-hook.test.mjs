@@ -489,7 +489,7 @@ test('quota-hook injects once per conversation, deduplicates, clears on recovery
 test('syncOnboardingLastLoginUsername updates existing onboarding keys safely and rejects missing/unsafe/unaccepted targets', (t) => {
   const { root } = makeSandbox(t);
 
-  // a) Updates agy.onboarding.lastLoginUsername, sets lastLoginIsGcpTos='false', removes jetski.onboarding.*, preserves other keys
+  // a) Updates agy.onboarding.lastLoginUsername, preserves existing non-GCP lastLoginIsGcpTos (defaulting to 'false' only if absent), removes jetski.onboarding.*, preserves other keys
   const storageA = join(root, 'app_storage_a.json');
   writeFileSync(
     storageA,
@@ -498,9 +498,9 @@ test('syncOnboardingLastLoginUsername updates existing onboarding keys safely an
         runInBackground: true,
         zoomLevel: 1.25,
         'agy.onboarding.lastLoginUsername': 'old@example.com',
-        'agy.onboarding.lastLoginIsGcpTos': 'true',
+        'agy.onboarding.lastLoginIsGcpTos': 'false',
         'jetski.onboarding.lastLoginUsername': 'legacy@example.com',
-        'jetski.onboarding.lastLoginIsGcpTos': 'true',
+        'jetski.onboarding.lastLoginIsGcpTos': 'false',
       },
       null,
       2
@@ -516,14 +516,13 @@ test('syncOnboardingLastLoginUsername updates existing onboarding keys safely an
   assert.equal(parsedA.runInBackground, true);
   assert.equal(parsedA.zoomLevel, 1.25);
 
-  // Also works when only legacy jetski.onboarding.lastLoginUsername exists
+  // Also works when only legacy jetski.onboarding.lastLoginUsername exists (without GCP ToS)
   const storageLegacy = join(root, 'app_storage_legacy.json');
   writeFileSync(
     storageLegacy,
     JSON.stringify({
       runInBackground: false,
       'jetski.onboarding.lastLoginUsername': 'legacy@example.com',
-      'jetski.onboarding.lastLoginIsGcpTos': 'true',
     })
   );
   assert.deepEqual(
@@ -536,6 +535,23 @@ test('syncOnboardingLastLoginUsername updates existing onboarding keys safely an
   assert.equal('jetski.onboarding.lastLoginUsername' in parsedLegacy, false);
   assert.equal('jetski.onboarding.lastLoginIsGcpTos' in parsedLegacy, false);
   assert.equal(parsedLegacy.runInBackground, false);
+
+  // Preserves GCP ToS records untouched (both string 'true' and boolean true on agy or jetski keys)
+  for (const [idx, gcpObj] of [
+    { 'agy.onboarding.lastLoginUsername': 'gcp1@example.com', 'agy.onboarding.lastLoginIsGcpTos': 'true' },
+    { 'agy.onboarding.lastLoginUsername': 'gcp2@example.com', 'agy.onboarding.lastLoginIsGcpTos': true },
+    { 'jetski.onboarding.lastLoginUsername': 'gcp3@example.com', 'jetski.onboarding.lastLoginIsGcpTos': 'true' },
+    { 'jetski.onboarding.lastLoginUsername': 'gcp4@example.com', 'jetski.onboarding.lastLoginIsGcpTos': true },
+  ].entries()) {
+    const gcpPath = join(root, `app_storage_gcp_${idx}.json`);
+    const rawGcp = JSON.stringify(gcpObj);
+    writeFileSync(gcpPath, rawGcp);
+    assert.deepEqual(
+      syncOnboardingLastLoginUsername('other@example.com', {}, 'linux', { storagePath: gcpPath }),
+      { updated: false, reason: 'GCP_TOS_PRESERVED' }
+    );
+    assert.equal(readFileSync(gcpPath, 'utf8'), rawGcp);
+  }
 
   // b) Missing prior lastLoginUsername returns NO_PRIOR_ACCEPTANCE and leaves file untouched
   const storageB = join(root, 'app_storage_b.json');
