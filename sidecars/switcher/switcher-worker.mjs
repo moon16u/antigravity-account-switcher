@@ -17,6 +17,7 @@ import { callLsRpc } from './active-work.mjs';
 import { isDarwinLanguageServerCommand, measureAntigravityMemory, parseTasklistMemoryCsv } from './memory-monitor.mjs';
 import {
   buildRelaunchEnv,
+  clearCredentialUserScope,
   detectRuntime,
   readRunInBackgroundSetting,
   relaunchAntigravity,
@@ -835,6 +836,12 @@ function applyJobCredentials(paths, job, validatedTokenRaw, targetMasked, effect
   if (job.mode === 'switch') {
     const written = writeActiveTokenRaw(paths, validatedTokenRaw, effectiveEnv);
     logBestEffort(paths, `TOKEN_WRITTEN target=${targetMasked} store=${written.target} keyringCleared=${written.keyringCleared ? 1 : 0}${dryRun ? ' DRY_RUN' : ''}`);
+    if (!dryRun) {
+      const scopeClear = clearCredentialUserScope(effectiveEnv, runtime);
+      if (scopeClear.removed || scopeClear.reason === 'unsafe_file' || scopeClear.reason === 'error') {
+        logBestEffort(paths, `CREDENTIAL_SCOPE_CLEANUP removed=${scopeClear.removed ? 1 : 0} reason=${scopeClear.reason}`);
+      }
+    }
     if (job.syncOnboarding !== true) logBestEffort(paths, 'ONBOARDING_SYNC skipped=disabled');
     else if (!dryRun) {
       const sync = syncOnboardingLastLoginUsername(job.targetEmail, effectiveEnv, runtime);
@@ -843,6 +850,12 @@ function applyJobCredentials(paths, job, validatedTokenRaw, targetMasked, effect
   } else if (job.mode === 'new-login') {
     const removed = removeActiveTokenRaw(paths, effectiveEnv);
     logBestEffort(paths, `TOKEN_REMOVED_FOR_NEW_LOGIN keyring=${removed.keyringRemoved ? 1 : 0} file=${removed.fileRemoved ? 1 : 0}${dryRun ? ' DRY_RUN' : ''}`);
+    if (!dryRun) {
+      const scopeClear = clearCredentialUserScope(effectiveEnv, runtime);
+      if (scopeClear.removed || scopeClear.reason === 'unsafe_file' || scopeClear.reason === 'error') {
+        logBestEffort(paths, `CREDENTIAL_SCOPE_CLEANUP removed=${scopeClear.removed ? 1 : 0} reason=${scopeClear.reason}`);
+      }
+    }
   }
 }
 

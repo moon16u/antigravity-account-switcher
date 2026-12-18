@@ -15,8 +15,12 @@ import { detectRuntime, resolveWindowsDirs } from './platform.mjs';
 
 export const KEYRING_SERVICE = 'gemini';
 export const KEYRING_USER = 'antigravity';
+export const KEYRING_USER_UNIFIED = 'antigravity-unified';
 export const WIN_CRED_TARGET = `${KEYRING_SERVICE}:${KEYRING_USER}`;
 export const WIN_CRED_TARGET_LEGACY = `LegacyGeneric:target=${WIN_CRED_TARGET}`;
+export const WIN_CRED_TARGET_UNIFIED = `${KEYRING_SERVICE}:${KEYRING_USER_UNIFIED}`;
+export const WIN_CRED_TARGET_UNIFIED_LEGACY = `LegacyGeneric:target=${WIN_CRED_TARGET_UNIFIED}`;
+export const UNIFIED_SESSION_MARKER = 'antigravity-unified-session';
 export const MAX_CREDENTIAL_BYTES = 32 * 1024;
 
 export function assertInsideDir(baseDir, targetPath) {
@@ -107,8 +111,10 @@ export function decodeWindowsCredentialBlob(buf) {
 }
 
 // Both readers use the CREDENTIALW fields through CredentialBlob. Only the
-// two fixed Antigravity targets can be queried. Blobs travel over stdout.
-const WINDOWS_CRED_PYTHON = `
+// fixed Antigravity targets can be queried. Blobs travel over stdout.
+function buildWindowsCredPython(targets) {
+  const targetList = targets.map((t) => `'${t}'`).join(', ');
+  return `
 import base64
 import ctypes as c
 from ctypes import wintypes as w
@@ -127,7 +133,7 @@ api.CredReadW.restype = w.BOOL
 api.CredFree.argtypes = [c.c_void_p]
 api.CredFree.restype = None
 ptr = PCredential()
-for target in ('${WIN_CRED_TARGET}', '${WIN_CRED_TARGET_LEGACY}'):
+for target in (${targetList}):
     if not api.CredReadW(target, 1, 0, c.byref(ptr)):
         if c.get_last_error() == 1168:
             continue
@@ -142,8 +148,11 @@ for target in ('${WIN_CRED_TARGET}', '${WIN_CRED_TARGET_LEGACY}'):
 else:
     print('CRED_NOT_FOUND')
 `;
+}
 
-const WINDOWS_CRED_POWERSHELL = `
+function buildWindowsCredPowershell(targets) {
+  const targetList = targets.map((t) => `"${t}"`).join(', ');
+  return `
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -166,7 +175,7 @@ public static class AntigravityCredential {
     private static extern void CredFree(IntPtr ptr);
 
     public static string Read() {
-        foreach (string target in new string[] { "${WIN_CRED_TARGET}", "${WIN_CRED_TARGET_LEGACY}" }) {
+        foreach (string target in new string[] { ${targetList} }) {
             IntPtr ptr;
             if (!CredReadW(target, 1, 0, out ptr)) {
                 int error = Marshal.GetLastWin32Error();
@@ -188,13 +197,23 @@ public static class AntigravityCredential {
 '@
 [AntigravityCredential]::Read()
 `;
+}
 
-export function readWindowsKeyringEntry(env = process.env, { execFn = execFileSync } = {}) {
-  const psArgs = ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_CRED_POWERSHELL];
+export function readWindowsKeyringEntry(
+  env = process.env,
+  { execFn = execFileSync, includeUnified = false, unifiedFirst = true } = {}
+) {
+  const targets = !includeUnified
+    ? [WIN_CRED_TARGET, WIN_CRED_TARGET_LEGACY]
+    : unifiedFirst
+      ? [WIN_CRED_TARGET_UNIFIED, WIN_CRED_TARGET_UNIFIED_LEGACY, WIN_CRED_TARGET, WIN_CRED_TARGET_LEGACY]
+      : [WIN_CRED_TARGET, WIN_CRED_TARGET_LEGACY, WIN_CRED_TARGET_UNIFIED, WIN_CRED_TARGET_UNIFIED_LEGACY];
+  const pythonScript = buildWindowsCredPython(targets);
+  const psArgs = ['-NoProfile', '-NonInteractive', '-Command', buildWindowsCredPowershell(targets)];
   const attempts = [
-    ['python', 'python', ['-c', WINDOWS_CRED_PYTHON]],
-    ['python', 'py', ['-3', '-c', WINDOWS_CRED_PYTHON]],
-    ['python', 'python3', ['-c', WINDOWS_CRED_PYTHON]],
+    ['python', 'python', ['-c', pythonScript]],
+    ['python', 'py', ['-3', '-c', pythonScript]],
+    ['python', 'python3', ['-c', pythonScript]],
     ['pwsh', 'pwsh', psArgs],
     ['powershell', 'powershell.exe', psArgs],
   ];
@@ -220,26 +239,31 @@ export function readWindowsKeyringEntry(env = process.env, { execFn = execFileSy
   return { ok: false, found: false, raw: '', backend: 'none', blocked: true };
 }
 
-export function clearWindowsKeyringEntry(env = process.env, { execFn = execFileSync } = {}) {
+export function clearWindowsKeyringEntry(env = process.env, { execFn = execFileSync, includeUnified = false } = {}) {
   const dirs = resolveWindowsDirs(env, 'win32');
   const sys32 = dirs.system32 || 'C:\\Windows\\System32';
   const cmdkeyExe = join(sys32, 'cmdkey.exe');
   if (execFn === execFileSync && !existsSync(cmdkeyExe)) {
     return false;
   }
-  for (const target of [WIN_CRED_TARGET_LEGACY, WIN_CRED_TARGET]) {
+  const targets = includeUnified
+    ? [WIN_CRED_TARGET_UNIFIED_LEGACY, WIN_CRED_TARGET_UNIFIED, WIN_CRED_TARGET_LEGACY, WIN_CRED_TARGET]
+    : [WIN_CRED_TARGET_LEGACY, WIN_CRED_TARGET];
+  let cleared = false;
+  for (const target of targets) {
     try {
       execFn(cmdkeyExe, [`/delete:${target}`], {
         stdio: 'ignore',
         timeout: 5000,
         windowsHide: true,
       });
-      return true;
+      cleared = true;
+      if (!includeUnified) return true;
     } catch {
       // Try next target syntax if not found
     }
   }
-  return false;
+  return cleared;
 }
 
 export function decodeMacKeychainSecret(rawText) {
@@ -266,16 +290,103 @@ export function decodeMacKeychainSecret(rawText) {
   return text;
 }
 
+export function hasUnifiedSessionMarker(paths) {
+  if (!paths?.geminiDir) return false;
+  try {
+    return assertNotSymlink(join(paths.geminiDir, UNIFIED_SESSION_MARKER));
+  } catch {
+    return false;
+  }
+}
+
+export function encodeGoKeyringSecret(rawJson) {
+  return `go-keyring-base64:${Buffer.from(String(rawJson || ''), 'utf8').toString('base64')}`;
+}
+
+export function mergeUnifiedPayload(existingRaw, incomingRawJson) {
+  let incoming;
+  try {
+    incoming = JSON.parse(incomingRawJson);
+  } catch {
+    return incomingRawJson;
+  }
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    return incomingRawJson;
+  }
+  let existing = null;
+  if (typeof existingRaw === 'string' && existingRaw.trim()) {
+    try {
+      const parsed = JSON.parse(existingRaw.trim());
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      // Ignore malformed existing keyring entry and normalize incoming payload.
+    }
+  }
+  if (existing) {
+    if (incoming.unified === undefined && typeof existing.unified === 'boolean') {
+      incoming.unified = existing.unified;
+    }
+    if (!incoming.writer_id && typeof existing.writer_id === 'string' && existing.writer_id) {
+      incoming.writer_id = existing.writer_id;
+    }
+  }
+  if (incoming.unified === undefined) {
+    incoming.unified = true;
+  }
+  return JSON.stringify(incoming);
+}
+
+function resolveKeyringAccount(account) {
+  return account === KEYRING_USER_UNIFIED ? KEYRING_USER_UNIFIED : KEYRING_USER;
+}
+
+function tryReadKeyringAccount(backend, account) {
+  try {
+    const val = backend.supportsUnifiedAccount ? backend.read(account) : backend.read();
+    return typeof val === 'string' ? val.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function removeFromKeyringBackend(backend) {
+  if (!backend) return false;
+  if (!backend.supportsUnifiedAccount) {
+    try {
+      return Boolean(backend.remove());
+    } catch {
+      return false;
+    }
+  }
+  let removedUnified = false;
+  let removedLegacy = false;
+  try {
+    removedUnified = Boolean(backend.remove(KEYRING_USER_UNIFIED));
+  } catch {
+    removedUnified = false;
+  }
+  try {
+    removedLegacy = Boolean(backend.remove(KEYRING_USER));
+  } catch {
+    removedLegacy = false;
+  }
+  return removedUnified || removedLegacy;
+}
+
 function createOsKeyringBackend(runtime) {
   if (runtime === 'darwin') {
     const securityBin = '/usr/bin/security';
     return {
-      read() {
+      supportsUnifiedAccount: true,
+      read(account = KEYRING_USER) {
+        const targetAccount = resolveKeyringAccount(account);
         if (!existsSync(securityBin)) return '';
         try {
           const out = execFileSync(
             securityBin,
-            ['find-generic-password', '-s', KEYRING_SERVICE, '-a', KEYRING_USER, '-w'],
+            ['find-generic-password', '-s', KEYRING_SERVICE, '-a', targetAccount, '-w'],
             { encoding: 'utf8', timeout: 5000 }
           );
           return decodeMacKeychainSecret(out);
@@ -285,7 +396,8 @@ function createOsKeyringBackend(runtime) {
           throw err;
         }
       },
-      write(secret) {
+      write(secret, account = KEYRING_USER) {
+        const targetAccount = resolveKeyringAccount(account);
         if (!existsSync(securityBin)) {
           throw new Error('KEYRING_BACKEND_UNAVAILABLE');
         }
@@ -294,15 +406,16 @@ function createOsKeyringBackend(runtime) {
         }
         const escaped = secret.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
         execFileSync(securityBin, ['-i'], {
-          input: `add-generic-password -U -s ${KEYRING_SERVICE} -a ${KEYRING_USER} -w "${escaped}"\n`,
+          input: `add-generic-password -U -s ${KEYRING_SERVICE} -a ${targetAccount} -w "${escaped}"\n`,
           encoding: 'utf8',
           timeout: 5000,
         });
       },
-      remove() {
+      remove(account = KEYRING_USER) {
+        const targetAccount = resolveKeyringAccount(account);
         if (!existsSync(securityBin)) return false;
         try {
-          execFileSync(securityBin, ['delete-generic-password', '-s', KEYRING_SERVICE, '-a', KEYRING_USER], {
+          execFileSync(securityBin, ['delete-generic-password', '-s', KEYRING_SERVICE, '-a', targetAccount], {
             stdio: 'ignore',
             timeout: 5000,
           });
@@ -317,26 +430,32 @@ function createOsKeyringBackend(runtime) {
 
   if (runtime === 'linux') {
     return {
-      read() {
+      supportsUnifiedAccount: true,
+      read(account = KEYRING_USER) {
+        const targetAccount = resolveKeyringAccount(account);
         try {
-          return execFileSync('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', KEYRING_USER], {
-            encoding: 'utf8',
-            timeout: 5000,
-          });
+          return decodeMacKeychainSecret(
+            execFileSync('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', targetAccount], {
+              encoding: 'utf8',
+              timeout: 5000,
+            })
+          );
         } catch (err) {
           if (err && (err.status === 1 || err.code === 'ENOENT')) return '';
           throw err;
         }
       },
-      write(secret) {
+      write(secret, account = KEYRING_USER) {
+        const targetAccount = resolveKeyringAccount(account);
         execFileSync(
           'secret-tool',
-          ['store', `--label=${KEYRING_SERVICE}`, 'service', KEYRING_SERVICE, 'username', KEYRING_USER],
+          ['store', `--label=${KEYRING_SERVICE}`, 'service', KEYRING_SERVICE, 'username', targetAccount],
           { input: secret, encoding: 'utf8', timeout: 5000 }
         );
       },
-      remove() {
-        execFileSync('secret-tool', ['clear', 'service', KEYRING_SERVICE, 'username', KEYRING_USER], {
+      remove(account = KEYRING_USER) {
+        const targetAccount = resolveKeyringAccount(account);
+        execFileSync('secret-tool', ['clear', 'service', KEYRING_SERVICE, 'username', targetAccount], {
           stdio: 'ignore',
           timeout: 5000,
         });
@@ -350,21 +469,27 @@ function createOsKeyringBackend(runtime) {
 
 export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
   const runtime = opts.runtime || detectRuntime(env);
+  const unifiedActive = hasUnifiedSessionMarker(paths);
   const useKeyring = shouldUseOsKeyring(paths, env, runtime);
   const backend = opts.keyringBackend || (useKeyring ? createOsKeyringBackend(runtime) : null);
 
   if (useKeyring && backend) {
-    try {
-      const val = backend.read();
-      const raw = typeof val === 'string' ? val.trim() : '';
-      if (raw) {
-        if (Buffer.byteLength(raw, 'utf8') > MAX_CREDENTIAL_BYTES) {
-          return { present: true, raw: '', source: 'keyring', oversize: true };
+    const accounts = backend.supportsUnifiedAccount
+      ? (unifiedActive ? [KEYRING_USER_UNIFIED, KEYRING_USER] : [KEYRING_USER, KEYRING_USER_UNIFIED])
+      : [KEYRING_USER];
+    for (const account of accounts) {
+      try {
+        const val = backend.supportsUnifiedAccount ? backend.read(account) : backend.read();
+        const raw = typeof val === 'string' ? val.trim() : '';
+        if (raw) {
+          if (Buffer.byteLength(raw, 'utf8') > MAX_CREDENTIAL_BYTES) {
+            return { present: true, raw: '', source: 'keyring', oversize: true };
+          }
+          return { present: true, raw, source: 'keyring' };
         }
-        return { present: true, raw, source: 'keyring' };
+      } catch {
+        // Keyring unavailable or errored -> try fallback account or file storage
       }
-    } catch {
-      // Keyring unavailable or errored -> fall back to file storage
     }
   }
 
@@ -378,7 +503,9 @@ export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
   }
 
   if (opts.allowWindowsKeyringRead === true && shouldClearWindowsKeyring(paths, env, runtime)) {
-    const winRes = typeof opts.winKeyringRead === 'function' ? opts.winKeyringRead() : readWindowsKeyringEntry(env);
+    const winRes = typeof opts.winKeyringRead === 'function'
+      ? opts.winKeyringRead()
+      : readWindowsKeyringEntry(env, { includeUnified: true, unifiedFirst: unifiedActive });
     if (winRes?.ok && winRes.raw) {
       if (Buffer.byteLength(winRes.raw, 'utf8') > MAX_CREDENTIAL_BYTES) {
         return { present: true, raw: '', source: 'keyring', oversize: true };
@@ -392,10 +519,13 @@ export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
 
 export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}) {
   const runtime = opts.runtime || detectRuntime(env);
+  const unifiedActive = hasUnifiedSessionMarker(paths);
 
   if (shouldClearWindowsKeyring(paths, env, runtime)) {
     const keyringCleared = Boolean(
-      typeof opts.winKeyringClear === 'function' ? opts.winKeyringClear() : clearWindowsKeyringEntry(env)
+      typeof opts.winKeyringClear === 'function'
+        ? opts.winKeyringClear()
+        : clearWindowsKeyringEntry(env, { includeUnified: true })
     );
     atomicWriteFile(paths.tokenPath, rawJson, 0o600);
     return { target: 'file', keyringCleared };
@@ -406,7 +536,27 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
 
   if (useKeyring && backend) {
     try {
-      backend.write(rawJson);
+      if (backend.supportsUnifiedAccount) {
+        const existingUnified = tryReadKeyringAccount(backend, KEYRING_USER_UNIFIED);
+        if (unifiedActive || Boolean(existingUnified)) {
+          const unifiedJson = mergeUnifiedPayload(existingUnified, rawJson);
+          const unifiedSecret = runtime === 'darwin' ? encodeGoKeyringSecret(unifiedJson) : unifiedJson;
+          backend.write(unifiedSecret, KEYRING_USER_UNIFIED);
+          // Sync legacy entry only if it already exists so stale credentials cannot linger.
+          if (tryReadKeyringAccount(backend, KEYRING_USER)) {
+            const legacySecret = runtime === 'darwin' ? encodeGoKeyringSecret(rawJson) : rawJson;
+            try {
+              backend.write(legacySecret, KEYRING_USER);
+            } catch {
+              // Best-effort sync of legacy entry alongside primary unified entry.
+            }
+          }
+        } else {
+          backend.write(rawJson, KEYRING_USER);
+        }
+      } else {
+        backend.write(rawJson);
+      }
       try {
         if (assertNotSymlink(paths.tokenPath)) {
           unlinkSync(paths.tokenPath);
@@ -416,12 +566,7 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
       }
       return { target: 'keyring', keyringCleared: false };
     } catch {
-      let keyringCleared = false;
-      try {
-        keyringCleared = Boolean(backend.remove());
-      } catch {
-        // Best-effort clear stale keyring entry before falling back to file
-      }
+      const keyringCleared = removeFromKeyringBackend(backend);
       atomicWriteFile(paths.tokenPath, rawJson, 0o600);
       return { target: 'file', keyringCleared };
     }
@@ -437,17 +582,15 @@ export function removeActiveTokenRaw(paths, env = process.env, opts = {}) {
 
   if (shouldClearWindowsKeyring(paths, env, runtime)) {
     keyringRemoved = Boolean(
-      typeof opts.winKeyringClear === 'function' ? opts.winKeyringClear() : clearWindowsKeyringEntry(env)
+      typeof opts.winKeyringClear === 'function'
+        ? opts.winKeyringClear()
+        : clearWindowsKeyringEntry(env, { includeUnified: true })
     );
   } else {
     const useKeyring = shouldUseOsKeyring(paths, env, runtime);
     const backend = opts.keyringBackend || (useKeyring ? createOsKeyringBackend(runtime) : null);
     if (useKeyring && backend) {
-      try {
-        keyringRemoved = Boolean(backend.remove());
-      } catch {
-        keyringRemoved = false;
-      }
+      keyringRemoved = removeFromKeyringBackend(backend);
     }
   }
 

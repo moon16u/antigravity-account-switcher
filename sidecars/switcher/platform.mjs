@@ -231,6 +231,45 @@ export function resolveAppStoragePath(env = process.env, runtime = detectRuntime
   return join(xdgConfig, 'Antigravity', 'app_storage.json');
 }
 
+export function resolveCredentialUserScopePath(env = process.env, runtime = detectRuntime(env)) {
+  const appStorageOverride = String(env?.ANTIGRAVITY_APP_STORAGE_PATH || '').trim();
+  if (appStorageOverride) {
+    return join(dirname(appStorageOverride), 'credential-user-scope');
+  }
+  // Isolated/sandboxed ANTIGRAVITY_GEMINI_DIR overrides without ANTIGRAVITY_APP_STORAGE_PATH
+  // intentionally skip touching the host App Support directory.
+  if (String(env?.ANTIGRAVITY_GEMINI_DIR || '').trim()) {
+    return '';
+  }
+  const appStoragePath = resolveAppStoragePath(env, runtime);
+  return appStoragePath ? join(dirname(appStoragePath), 'credential-user-scope') : '';
+}
+
+export function clearCredentialUserScope(
+  env = process.env,
+  runtime = detectRuntime(env),
+  { scopePath = '' } = {}
+) {
+  const targetPath = scopePath || resolveCredentialUserScopePath(env, runtime);
+  if (!targetPath) return { removed: false, reason: 'unavailable' };
+  let st;
+  try {
+    st = lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { removed: false, reason: 'missing' };
+    return { removed: false, reason: 'error' };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { removed: false, reason: 'unsafe_file' };
+  }
+  try {
+    unlinkSync(targetPath);
+    return { removed: true, reason: 'ok' };
+  } catch {
+    return { removed: false, reason: 'error' };
+  }
+}
+
 export function readRunInBackgroundSetting(env = process.env, runtime = detectRuntime(env)) {
   const defaultVal = runtime === 'darwin';
   const storagePath = resolveAppStoragePath(env, runtime);

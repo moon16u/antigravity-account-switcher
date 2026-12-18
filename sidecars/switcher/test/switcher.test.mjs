@@ -46,9 +46,11 @@ import {
 } from '../quota-snapshots.mjs';
 import {
   buildRelaunchEnv,
+  clearCredentialUserScope,
   detectRuntime,
   readRunInBackgroundSetting,
   resolveAppStoragePath,
+  resolveCredentialUserScopePath,
   resolveLanguageServerCandidates,
   winPathToWslPath,
   wslPathToWinPath,
@@ -64,16 +66,23 @@ import {
   clearWindowsKeyringEntry,
   decodeMacKeychainSecret,
   decodeWindowsCredentialBlob,
+  encodeGoKeyringSecret,
+  hasUnifiedSessionMarker,
   KEYRING_SERVICE,
   KEYRING_USER,
+  KEYRING_USER_UNIFIED,
   MAX_CREDENTIAL_BYTES,
+  mergeUnifiedPayload,
   readActiveTokenRaw,
   readWindowsKeyringEntry,
   removeActiveTokenRaw,
   shouldClearWindowsKeyring,
   shouldUseOsKeyring,
+  UNIFIED_SESSION_MARKER,
   WIN_CRED_TARGET,
   WIN_CRED_TARGET_LEGACY,
+  WIN_CRED_TARGET_UNIFIED,
+  WIN_CRED_TARGET_UNIFIED_LEGACY,
   writeActiveTokenRaw,
 } from '../token-store.mjs';
 import {
@@ -1753,6 +1762,171 @@ test('token-store: Windows cmdkey clear + file handoff and Darwin/Linux keyring 
   assert.deepEqual(rmMac, { keyringRemoved: true, fileRemoved: true });
   assert.equal(keyringValue, '');
   assert.equal(existsSync(paths.tokenPath), false);
+});
+
+test('token-store: Antigravity 2.40+ unified keyring routing, go-keyring encoding, and credential-user-scope cleanup', (t) => {
+  const { root, geminiDir } = makeSandbox(t);
+  const paths = {
+    geminiDir,
+    tokenPath: join(root, 'standalone-token'),
+    dataDir: join(root, 'unified-data'),
+    useKeyring: true,
+  };
+
+  assert.equal(hasUnifiedSessionMarker(paths), false);
+  writeFileSync(join(geminiDir, UNIFIED_SESSION_MARKER), '', { mode: 0o600 });
+  assert.equal(hasUnifiedSessionMarker(paths), true);
+
+  const store = new Map();
+  const unifiedBackend = {
+    supportsUnifiedAccount: true,
+    read(account = KEYRING_USER) {
+      const raw = store.get(account) || '';
+      return raw ? decodeMacKeychainSecret(raw) : '';
+    },
+    write(secret, account = KEYRING_USER) {
+      store.set(account, secret);
+    },
+    remove(account = KEYRING_USER) {
+      return store.delete(account);
+    },
+  };
+
+  const nativeUnified = JSON.stringify({
+    token: {
+      access_token: 'ya29.native',
+      refresh_token: '1//native-unified-refresh',
+      token_type: 'Bearer',
+      expiry: '2026-12-18T15:26:19.709417+08:00',
+    },
+    auth_method: 'consumer',
+    unified: true,
+    id_token_email: 'unified@example.com',
+    writer_id: 'writer-xyz',
+  });
+  store.set(KEYRING_USER_UNIFIED, encodeGoKeyringSecret(nativeUnified));
+
+  const readUnified = readActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: unifiedBackend });
+  assert.equal(readUnified.present, true);
+  assert.equal(readUnified.source, 'keyring');
+  assert.equal(JSON.parse(readUnified.raw).id_token_email, 'unified@example.com');
+  assert.equal(JSON.parse(readUnified.raw).writer_id, 'writer-xyz');
+
+  // Writing a legacy-shaped token while unified session is active preserves writer_id + unified=true and uses go-keyring-base64 on macOS.
+  const incomingLegacy = JSON.stringify({
+    token: {
+      access_token: 'ya29.next',
+      refresh_token: '1//next-refresh-value',
+      token_type: 'Bearer',
+      expiry: '2026-12-18T16:00:00.000Z',
+    },
+    auth_method: 'consumer',
+    id_token_email: 'next@example.com',
+  });
+  const writeRes = writeActiveTokenRaw(paths, incomingLegacy, {}, { runtime: 'darwin', keyringBackend: unifiedBackend });
+  assert.deepEqual(writeRes, { target: 'keyring', keyringCleared: false });
+  assert.ok(store.get(KEYRING_USER_UNIFIED).startsWith('go-keyring-base64:'));
+  const writtenUnified = JSON.parse(decodeMacKeychainSecret(store.get(KEYRING_USER_UNIFIED)));
+  assert.equal(writtenUnified.id_token_email, 'next@example.com');
+  assert.equal(writtenUnified.unified, true);
+  assert.equal(writtenUnified.writer_id, 'writer-xyz');
+  assert.equal(store.has(KEYRING_USER), false);
+
+  // Removing clears both unified and legacy keyring entries.
+  store.set(KEYRING_USER, 'stale');
+  const rmRes = removeActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: unifiedBackend });
+  assert.deepEqual(rmRes, { keyringRemoved: true, fileRemoved: false });
+  assert.equal(store.size, 0);
+
+  // Fallback catch on writeActiveTokenRaw still clears legacy entry even if removing unified throws.
+  const partialFailStore = new Map([[KEYRING_USER, 'stale-legacy']]);
+  const partialFailBackend = {
+    supportsUnifiedAccount: true,
+    read(account = KEYRING_USER) {
+      return partialFailStore.get(account) || '';
+    },
+    write() {
+      throw new Error('KEYRING_WRITE_FAILED');
+    },
+    remove(account = KEYRING_USER) {
+      if (account === KEYRING_USER_UNIFIED) throw new Error('UNIFIED_REMOVE_FAILED');
+      return partialFailStore.delete(account);
+    },
+  };
+  const fallbackWriteRes = writeActiveTokenRaw(paths, incomingLegacy, {}, {
+    runtime: 'darwin',
+    keyringBackend: partialFailBackend,
+  });
+  assert.deepEqual(fallbackWriteRes, { target: 'file', keyringCleared: true });
+  assert.equal(partialFailStore.has(KEYRING_USER), false);
+
+  // Windows read & clear with includeUnified=true includes unified targets and honors unifiedFirst ordering.
+  const winReadCalls = [];
+  const winRead = readWindowsKeyringEntry({}, {
+    includeUnified: true,
+    execFn(command, args) {
+      winReadCalls.push({ command, args });
+      return `CRED_B64:${Buffer.from(nativeUnified).toString('base64')}\r\n`;
+    },
+  });
+  assert.equal(winRead.ok, true);
+  assert.ok(winReadCalls[0].args.at(-1).includes(WIN_CRED_TARGET_UNIFIED));
+
+  const winReadLegacyFirstCalls = [];
+  const winReadLegacyFirst = readWindowsKeyringEntry({}, {
+    includeUnified: true,
+    unifiedFirst: false,
+    execFn(command, args) {
+      winReadLegacyFirstCalls.push({ command, args });
+      return `CRED_B64:${Buffer.from(nativeUnified).toString('base64')}\r\n`;
+    },
+  });
+  assert.equal(winReadLegacyFirst.ok, true);
+  const pyScript = winReadLegacyFirstCalls[0].args.at(-1);
+  assert.ok(pyScript.indexOf(WIN_CRED_TARGET_LEGACY) < pyScript.indexOf(WIN_CRED_TARGET_UNIFIED));
+
+  const winClearedTargets = [];
+  const winCleared = clearWindowsKeyringEntry({ SystemRoot: 'C:\\Windows' }, {
+    includeUnified: true,
+    execFn(_bin, args) {
+      winClearedTargets.push(args[0]);
+    },
+  });
+  assert.equal(winCleared, true);
+  assert.deepEqual(winClearedTargets, [
+    `/delete:${WIN_CRED_TARGET_UNIFIED_LEGACY}`,
+    `/delete:${WIN_CRED_TARGET_UNIFIED}`,
+    `/delete:${WIN_CRED_TARGET_LEGACY}`,
+    `/delete:${WIN_CRED_TARGET}`,
+  ]);
+
+  // mergeUnifiedPayload keeps explicit incoming fields and fills missing metadata.
+  const merged = JSON.parse(mergeUnifiedPayload(nativeUnified, incomingLegacy));
+  assert.equal(merged.unified, true);
+  assert.equal(merged.writer_id, 'writer-xyz');
+
+  // credential-user-scope cleanup respects sandbox isolation and rejects symlinks.
+  assert.equal(resolveCredentialUserScopePath({ ANTIGRAVITY_GEMINI_DIR: geminiDir }, 'darwin'), '');
+  const appStoragePath = join(root, 'Antigravity', 'app_storage.json');
+  const scopePath = resolveCredentialUserScopePath({ ANTIGRAVITY_APP_STORAGE_PATH: appStoragePath }, 'darwin');
+  assert.equal(scopePath, join(root, 'Antigravity', 'credential-user-scope'));
+  mkdirSync(join(root, 'Antigravity'), { recursive: true });
+  writeFileSync(scopePath, 'u1234567890abcdef', 'utf8');
+  assert.deepEqual(clearCredentialUserScope({ ANTIGRAVITY_APP_STORAGE_PATH: appStoragePath }, 'darwin'), {
+    removed: true,
+    reason: 'ok',
+  });
+  assert.equal(existsSync(scopePath), false);
+  if (process.platform !== 'win32') {
+    const outside = join(root, 'outside-scope');
+    writeFileSync(outside, 'keep', 'utf8');
+    symlinkSync(outside, scopePath);
+    assert.deepEqual(clearCredentialUserScope({ ANTIGRAVITY_APP_STORAGE_PATH: appStoragePath }, 'darwin'), {
+      removed: false,
+      reason: 'unsafe_file',
+    });
+    assert.equal(existsSync(outside), true);
+  }
 });
 
 test('switcher-worker --detach-worker double-fork DRY_RUN and runWorker with dataDirArg + job.context', async (t) => {
