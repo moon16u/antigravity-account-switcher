@@ -6,6 +6,19 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-12-18
+
+### Fixed
+
+- **Merged Antigravity `2.40.0+` unified keyring & `credential-user-scope` cleanup enhancements** ([#3](https://github.com/moon16u/antigravity-account-switcher/pull/3), thanks to [@tujj99](https://github.com/tujj99)):
+  - **`credential-user-scope` cache cleanup** (`sidecars/switcher/platform.mjs`, `switcher-worker.mjs`): clears stale `credential-user-scope` pointer cache files under the Antigravity app directory on `switch` and `new-login` (with symlink rejection and `ANTIGRAVITY_GEMINI_DIR` sandbox isolation), ensuring the restarted desktop app loads the target account cleanly.
+  - **Unified payload metadata preservation & native `go-keyring-base64:` encoding** (`sidecars/switcher/token-store.mjs`): preserves `unified` and `writer_id` metadata via `mergeUnifiedPayload` when switching legacy-saved accounts into the unified slot (both OS Keyring and file handoff), writes `go-keyring-base64:`-encoded payloads to macOS Keychain (`encodeGoKeyringSecret`), decodes `go-keyring-base64:` on Linux `secret-tool` reads, and detects existing `antigravity-unified` keyring entries even if the session marker file is absent.
+  - **Independent dual-slot keyring fallback cleanup**: isolates removal errors per slot (`removeFromKeyringBackend`) so a failure deleting one slot never skips cleaning the other.
+
+### Tests
+
+- Merged and expanded isolated test coverage to **148 tests** (all passing on both standard and `--use-env-proxy` runs).
+
 ## [0.8.2] - 2026-12-18
 
 ### Fixed

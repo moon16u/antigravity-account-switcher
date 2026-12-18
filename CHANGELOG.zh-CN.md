@@ -6,6 +6,19 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.3] - 2026-12-18
+
+### 修复
+
+- **合入 Antigravity `2.40.0+` 统一凭据编码与 `credential-user-scope` 指针清理增强**（[#3](https://github.com/moon16u/antigravity-account-switcher/pull/3)，感谢 [@tujj99](https://github.com/tujj99)）：
+  - **清理 `credential-user-scope` 指针缓存**（`sidecars/switcher/platform.mjs`、`switcher-worker.mjs`）：在 `switch` 与 `new-login` 路径中自动清理 Antigravity 应用目录下的陈旧 `credential-user-scope` 指针文件（带符号链接防护与 `ANTIGRAVITY_GEMINI_DIR` 沙盒隔离），确保重启后桌面端稳定加载目标账号。
+  - **保留统一槽位元数据与 macOS 原生 `go-keyring-base64:` 编码**（`sidecars/switcher/token-store.mjs`）：将老槽位备份的账号切入统一槽位时，经 `mergeUnifiedPayload` 保留 `unified` 与 `writer_id` 元数据（同时覆盖 OS Keyring 与文件交接）；macOS Keychain 写入改为原生 `go-keyring-base64:` 编码（`encodeGoKeyringSecret`），Linux `secret-tool` 读取同步支持解码，并兼容无标记文件但 Keyring 已存 `antigravity-unified` 的兜底路由。
+  - **双槽独立容错清理**：抽离 `removeFromKeyringBackend`，清理单槽异常时不再跳过另一槽位。
+
+### 测试
+
+- 整合 PR #3 用例，全隔离测试增至 **148 项**（常规与 `--use-env-proxy` 模式均全绿）。
+
 ## [0.8.2] - 2026-12-18
 
 ### 修复
