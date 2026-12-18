@@ -6,6 +6,25 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.2] - 2026-12-18
+
+### 修复
+
+- **加固 Windows 凭据管理器清理并兼容 Antigravity `2.39.0+` 双槽位登录态**（`sidecars/switcher/token-store.mjs`、`vault.mjs`、`key-store.mjs`、`platform.mjs`、`switcher-worker.mjs`）：
+  - 将 Windows 切号清旧凭据升级为优先调用 Win32 `advapi32.dll` `CredDeleteW`（Python `ctypes` → 非隐藏 `pwsh` / `powershell.exe`，禁用 `-WindowStyle Hidden` 与 `-EncodedCommand`），精准区分已清除（`cleared`）、本就为空（`1168` / `absent`）与真实失败（`failed`），并在不可用或部分失败时回退 4 目标全量 `cmdkey.exe /delete`，根治旧凭据残留导致重启后被顶回旧号的问题。
+  - 完整兼容 Antigravity `2.39.0+` 引入的 `slottedTokenStorage` 双槽位（`gemini:antigravity` / `jetski-standalone-oauth-token` 与 `gemini:antigravity-unified` / `jetski-standalone-oauth-token-unified`，按 `antigravity-unified-session` 标记优先读写当前激活槽位，切号与新增登录时同步清理非激活槽残留）。
+  - 拆分 `resolvePaths` 与 `spawnDetachedWorker` 中的 `useTokenKeyring` 与 `useVaultKeyring`，避免 `SWITCHER_KEY_STORE=file` 或 `dataDir` 参数误关 OAuth 凭据的 Windows Keyring 清理。
+- **VBS 重拉探活自动回退与切号失败持久化提示**（`sidecars/switcher/platform.mjs`、`switcher-worker.mjs`、`vault.mjs`、`main.mjs`、`scripts/mcp-server.mjs`、`public/`）：
+  - Windows / WSL 走 `launch-env-proxy.vbs`（或自定义 `.vbs`）重拉后，后台 Worker 新增 `Antigravity.exe` 进程探活（`RELAUNCH_VERIFIED source=vbs`）；若超时未见进程，自动跳过 VBS 直接拉起 `Antigravity.exe`（`skipVbs: true`）并二次确认，彻底避免 VBS 被安全软件拦截后静默关闭无响应。
+  - 每次切号结束落盘脱敏的 `last-switch-result.json`（`0600`），将 `KEYRING_CLEAR_FAILED`、`RELAUNCH_FAILED`、`LS_STILL_RUNNING` 等异常直接展示在侧栏可关闭告警横幅（`POST /api/switch-result/dismiss`）与 MCP `get_switcher_status` 中；Windows 下若双重重拉均失败则额外触发轻量非阻塞原生提示。
+- **收紧 `skipOnboardingPrompt` 对 GCP ToS 的保护并优化换机解密失败提示**（`sidecars/switcher/platform.mjs`、`vault.mjs`、`main.mjs`、`README.md`、`README.zh-CN.md`）：
+  - `syncOnboardingLastLoginUsername` 检测到宿主已有 GCP/Workspace 条款标记（`lastLoginIsGcpTos` 为 `true`/`'true'`）时原样跳过不改写 `app_storage.json`（`GCP_TOS_PRESERVED`），非 GCP 场景保留既有键值而不再无条件覆写。
+  - 将密钥库解密失败细化为专属 `VAULT_DECRYPT_FAILED` 提示并补充中英文 README 说明，明确指引换机或重装系统后删除旧 `vault.enc.json` 并通过官方登录重新保存即可。
+
+### 测试
+
+- 新增 `sidecars/switcher/test/keyring-relaunch-and-hardening.test.mjs` 并扩充回归用例，全隔离测试增至 **147 项**（常规与 `--use-env-proxy` 模式均全绿）。
+
 ## [0.8.1] - 2026-12-12
 
 ### 变更

@@ -6,6 +6,25 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-18
+
+### Fixed
+
+- **Hardened Windows Credential Manager clearing & Antigravity `2.39.0+` Unified Login dual-slot compatibility** (`sidecars/switcher/token-store.mjs`, `vault.mjs`, `key-store.mjs`, `platform.mjs`, `switcher-worker.mjs`):
+  - Upgraded Windows keyring clearing (`clearWindowsKeyringEntryDetailed`) to call Win32 `advapi32.dll` `CredDeleteW` directly (Python `ctypes` → non-hidden `pwsh` / `powershell.exe` without `-WindowStyle Hidden` or `-EncodedCommand`), cleanly distinguishing deleted (`cleared`), already absent (`1168` / `absent`), and actual failures (`failed`), with a 4-target `cmdkey.exe /delete` fallback so switching no longer silently reverts to a leftover keyring account.
+  - Added full dual-slot support for Antigravity `2.39.0+` `slottedTokenStorage` (`gemini:antigravity` / `jetski-standalone-oauth-token` and `gemini:antigravity-unified` / `jetski-standalone-oauth-token-unified`, honoring `antigravity-unified-session` priority on read/write and clearing both slots on switch/remove).
+  - Decoupled `useTokenKeyring` from `useVaultKeyring` in `resolvePaths` and `spawnDetachedWorker` so setting `SWITCHER_KEY_STORE=file` or passing `dataDir` never disables Windows OAuth keyring cleanup.
+- **VBS relaunch verification, automatic `Antigravity.exe` fallback, & persistent switch failure visibility** (`sidecars/switcher/platform.mjs`, `switcher-worker.mjs`, `vault.mjs`, `main.mjs`, `scripts/mcp-server.mjs`, `public/`):
+  - After launching `launch-env-proxy.vbs` (or a custom `.vbs`) on Windows/WSL, the worker now polls for an `Antigravity.exe` process (`RELAUNCH_VERIFIED source=vbs`); if no process appears within the timeout, it automatically falls back to launching `Antigravity.exe` directly (`skipVbs: true`) and verifies startup again.
+  - Persists sanitized `last-switch-result.json` (`0600`) across switches and surfaces recent failures (`KEYRING_CLEAR_FAILED`, `RELAUNCH_FAILED`, `LS_STILL_RUNNING`) in both the Sidecar panel (as a dismissible warning banner via `POST /api/switch-result/dismiss`) and MCP `get_switcher_status`, plus a best-effort non-blocking native alert on Windows if relaunch fails completely.
+- **Protected existing GCP ToS onboarding state & friendlier vault decryption guidance** (`sidecars/switcher/platform.mjs`, `vault.mjs`, `main.mjs`, `README.md`, `README.zh-CN.md`):
+  - `syncOnboardingLastLoginUsername` now leaves `app_storage.json` untouched (`GCP_TOS_PRESERVED`) when an existing GCP/Workspace ToS flag (`lastLoginIsGcpTos: true/'true'`) is present, and preserves existing non-GCP values instead of unconditionally overwriting them.
+  - Mapped vault AES-GCM decryption errors to a dedicated `VAULT_DECRYPT_FAILED` code with clear guidance for machine migrations / OS reinstalls (remove the old `vault.enc.json` and re-save accounts via official native sign-in).
+
+### Tests
+
+- Added `sidecars/switcher/test/keyring-relaunch-and-hardening.test.mjs` and expanded existing suites to **147 isolated tests** (passing on both standard and `--use-env-proxy` runs).
+
 ## [0.8.1] - 2026-12-12
 
 ### Changed
