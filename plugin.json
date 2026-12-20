@@ -3,7 +3,7 @@
   "displayName": "Account Switcher",
   "version": "0.8.4",
   "description": "Local-first management of multiple Google Antigravity 2.0 accounts with AES-256-GCM encrypted credential storage, official native Google sign-in, local quota snapshots, and safe account switching across Windows, WSL2, macOS, and Linux.",
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "author": "moon16u",
   "homepage": "https://github.com/moon16u/antigravity-account-switcher",
   "repository": "https://github.com/moon16u/antigravity-account-switcher",

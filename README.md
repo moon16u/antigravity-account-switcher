@@ -3,7 +3,7 @@ English | [简体中文](README.zh-CN.md) | [Changelog](CHANGELOG.md)
 # Antigravity Account Switcher
 
 [![CI](https://github.com/moon16u/antigravity-account-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/moon16u/antigravity-account-switcher/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 ![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-339933)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)
 
@@ -12,7 +12,7 @@ A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **
 > [!IMPORTANT]
 > **Upgrade notice (`v0.2.x / v0.3.x` → `v0.4.0`)**: `v0.4.0` switches to a local-first, low-risk architecture with no outbound Google API calls, no binary extraction, and no 60s background polling. If you installed an earlier version, please run `git pull` inside the plugin directory and restart Antigravity.
 >
-> **Heads-up**: I use this plugin myself every day and have not experienced any account issues or bans so far — if that ever changes, I will update this notice promptly. That said, switching multiple accounts on the same device still carries inherent platform policy risk, so please switch sensibly and be mindful with primary accounts. This is an independent MIT-licensed community tool; please assess the risk for your own setup (see [Risk Notice & Disclaimer](#risk-notice--disclaimer)).
+> **Heads-up**: I use this plugin myself every day and have not experienced any account issues or bans so far — if that ever changes, I will update this notice promptly. That said, switching multiple accounts on the same device still carries inherent platform policy risk, so please switch sensibly and be mindful with primary accounts. This is an independent community tool licensed under [MITNC-1.0](LICENSE); please assess the risk for your own setup (see [Risk Notice & Disclaimer](#risk-notice--disclaimer)).
 
 | Floating View Usage & OS Keyring | Switch by Quota | Advanced Settings & Hard Gate |
 | :---: | :---: | :---: |
@@ -70,7 +70,7 @@ A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **
 
 - **Author's Real-World Status**: I actively use this plugin on Windows and WSL2 in my own daily workflow. As of now, no account restrictions or bans have occurred from using it — should that ever change, I will document it here openly and promptly.
 - **Practical Guidance**: Even with zero remote requests and zero idle polling in `v0.4.0`, rotating multiple accounts on the same device and network remains within platform policy boundaries. Consider keeping your mounted account count and daily switch frequency moderate, and leave **Agent Autonomous Switch** off for important primary accounts.
-- **Disclaimer**: This is an independent open-source community project, not affiliated with or endorsed by Google, provided "AS IS" under the [MIT License](LICENSE). All credentials remain encrypted locally on your own machine. Please review and follow the relevant Google / Antigravity Terms of Service and use this tool at your own discretion; the author is not responsible for any account restrictions, quota changes, or other consequences arising from its use.
+- **Disclaimer**: This is an independent community project, not affiliated with or endorsed by Google, provided "AS IS" under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). All credentials remain encrypted locally on your own machine. Please review and follow the relevant Google / Antigravity Terms of Service and use this tool at your own discretion; the author is not responsible for any account restrictions, quota changes, or other consequences arising from its use.
 
 ## Requirements
 
@@ -189,4 +189,4 @@ for f in scripts/*.mjs sidecars/switcher/*.mjs sidecars/switcher/test/*.mjs side
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE) (MIT + NO CLAUDE License)

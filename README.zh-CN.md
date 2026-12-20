@@ -3,7 +3,7 @@
 # Antigravity Account Switcher（Antigravity 多账号切换插件）
 
 [![CI](https://github.com/moon16u/antigravity-account-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/moon16u/antigravity-account-switcher/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 ![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-339933)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)
 
@@ -12,7 +12,7 @@
 > [!IMPORTANT]
 > **旧版升级提醒（`v0.2.x / v0.3.x` → `v0.4.0`）**：`v0.4.0` 已切换为本地优先的低风险架构（移除远端接口直连、二进制提取与 60 秒后台轮询）。如果你此前安装过旧版本，建议尽快在插件目录执行 `git pull` 并重启 Antigravity。
 >
-> **使用须知**：作者本人日常也在使用本插件，截至目前尚未遇到因使用本插件导致的账号异常或封禁（如后续出现相关情况，也会第一时间同步说明）。不过同设备多账号切换本身仍存在一定的平台风控边界，建议合理控制切换频率、主力账号按需谨慎使用。本项目为独立开源工具，按 MIT 协议提供，请结合自身情况评估使用（详见[风险提示与免责声明](#风险提示与免责声明)）。
+> **使用须知**：作者本人日常也在使用本插件，截至目前尚未遇到因使用本插件导致的账号异常或封禁（如后续出现相关情况，也会第一时间同步说明）。不过同设备多账号切换本身仍存在一定的平台风控边界，建议合理控制切换频率、主力账号按需谨慎使用。本项目为独立社区工具，按 [MITNC-1.0 协议](LICENSE)提供，请结合自身情况评估使用（详见[风险提示与免责声明](#风险提示与免责声明)）。
 
 | 悬浮「查看用量」与系统凭据库 | 按余量切换 | 高级设置与硬权限门禁 |
 | :---: | :---: | :---: |
@@ -70,7 +70,7 @@
 
 - **作者自用状态**：作者本人日常在 Windows 与 WSL2 环境下也在使用本插件，截至目前未因此遇到账号受限或封禁；如果后续真的出现相关情况，会第一时间如实更新到这里供大家参考。
 - **理性使用建议**：即便 `v0.4.0` 已彻底移除远端请求与后台轮询，同设备、同网络下轮换多个账号仍属于平台策略层面的固有风控边界。建议合理控制单机挂载的账号数量与每日切换频次，重要主力账号建议保持「Agent 自主切号」关闭、仅按需手动切换。
-- **免责声明**：本项目为独立社区开源插件，与 Google 无隶属或合作关系，按 [MIT 协议](LICENSE) 以「现状（AS IS）」提供；所有账号凭证仅以加密形式保存在你的本地设备中。使用前请了解并遵守 Google / Antigravity 相关服务条款，结合自身情况自主评估；因平台策略调整或使用本插件产生的任何账号受限、配额变化或其他后果，均需由使用者自行承担。
+- **免责声明**：本项目为独立社区插件，与 Google 无隶属或合作关系，按 [MIT + NO CLAUDE 协议（MITNC-1.0）](LICENSE) 以「现状（AS IS）」提供；所有账号凭证仅以加密形式保存在你的本地设备中。使用前请了解并遵守 Google / Antigravity 相关服务条款，结合自身情况自主评估；因平台策略调整或使用本插件产生的任何账号受限、配额变化或其他后果，均需由使用者自行承担。
 
 ## 运行要求
 
@@ -187,6 +187,6 @@ node --test sidecars/switcher/test/in-place-and-memory.test.mjs sidecars/switche
 for f in scripts/*.mjs sidecars/switcher/*.mjs sidecars/switcher/test/*.mjs sidecars/switcher/public/app.js; do node --check "$f"; done
 ```
 
-## 开源许可
+## 许可协议
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）
