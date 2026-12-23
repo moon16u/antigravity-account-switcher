@@ -13,9 +13,10 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { join } from 'node:path';
-import { detectRuntime, resolveWindowsDirs } from './platform.mjs';
-import { assertNotSymlink, decodeWindowsCredentialBlob, ensureSecureDir, safeChmod } from './token-store.mjs';
+import { detectRuntime } from './platform.mjs';
+import {
+  assertNotSymlink, createWindowsHelperRunner, decodeWindowsCredentialBlob, ensureSecureDir, safeChmod,
+} from './token-store.mjs';
 
 export const VAULT_KEYRING_SERVICE = 'antigravity-account-switcher';
 export const VAULT_KEYRING_ACCOUNT = 'vault-key';
@@ -169,46 +170,24 @@ function unavailableKey(backend) {
   return { ok: false, found: false, keyHex: '', backend };
 }
 
-function createWindowsBackend(env, run, remove) {
-  function* attempts(python, powershell) {
-    const psArgs = ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_CREDENTIAL_POWERSHELL + powershell];
-    yield ['python', 'python', ['-c', python]];
-    yield ['python', 'py', ['-3', '-c', python]];
-    yield ['python', 'python3', ['-c', python]];
-    yield ['pwsh', 'pwsh', psArgs];
-    yield ['powershell', 'powershell.exe', psArgs];
-  }
-
+function createWindowsBackend(env, execFn) {
+  const runner = createWindowsHelperRunner(env, execFn);
   return {
     read() {
-      for (const [backend, bin, args] of attempts(WINDOWS_READ_PYTHON, '[AntigravityVaultCredential]::Read()')) {
-        try {
-          const output = String(run(bin, args) || '').replace(/\r/g, '');
-          if (/^CRED_NOT_FOUND$/m.test(output)) return { ...MISSING_KEY, backend };
-          const match = /^CRED_B64:((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?)$/m.exec(output);
-          if (match) return foundKey(decodeWindowsCredentialBlob(Buffer.from(match[1], 'base64')), backend);
-        } catch {
-          // Invocation errors can contain credentials from stdout or stderr.
-        }
-      }
-      return unavailableKey('win32');
+      const psRead = WINDOWS_CREDENTIAL_POWERSHELL + '[AntigravityVaultCredential]::Read()';
+      return runner.run(WINDOWS_READ_PYTHON, psRead, (output, backend) => {
+        if (/^CRED_NOT_FOUND$/m.test(output)) return { ...MISSING_KEY, backend };
+        const match = /^CRED_B64:((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?)$/m.exec(output);
+        if (match) return foundKey(decodeWindowsCredentialBlob(Buffer.from(match[1], 'base64')), backend);
+      }) ?? unavailableKey('win32');
     },
     write(keyHex) {
       const input = parseVaultKeyHex(keyHex) + '\n';
-      const psWrite = '[AntigravityVaultCredential]::Write([Console]::In.ReadLine())';
-      for (const [, bin, args] of attempts(WINDOWS_WRITE_PYTHON, psWrite)) {
-        try {
-          run(bin, args, input);
-          return true;
-        } catch {
-          // Try the next interpreter without exposing the invocation error.
-        }
-      }
-      return false;
+      const psWrite = WINDOWS_CREDENTIAL_POWERSHELL + '[AntigravityVaultCredential]::Write([Console]::In.ReadLine())';
+      return runner.run(WINDOWS_WRITE_PYTHON, psWrite, () => true, { input }) ?? false;
     },
     remove() {
-      const { system32 } = resolveWindowsDirs(env, 'win32');
-      return remove(join(system32, 'cmdkey.exe'), [`/delete:${WIN_VAULT_KEY_TARGET}`], { windowsHide: true });
+      return runner.remove(WIN_VAULT_KEY_TARGET);
     },
   };
 }
@@ -220,16 +199,16 @@ export function createVaultKeyBackend(runtime, env = process.env, { execFn = exe
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     });
   }
-  function remove(bin, args, options) {
+  function remove(bin, args) {
     try {
-      execFn(bin, args, { env, timeout: 5000, stdio: 'ignore', ...options });
+      execFn(bin, args, { env, timeout: 5000, stdio: 'ignore' });
       return true;
     } catch {
       return false;
     }
   }
 
-  if (runtime === 'win32') return createWindowsBackend(env, run, remove);
+  if (runtime === 'win32') return createWindowsBackend(env, execFn);
   const mac = runtime === 'darwin';
   if (!mac && ((runtime !== 'linux' && runtime !== 'wsl') || !env?.DBUS_SESSION_BUS_ADDRESS)) return null;
 

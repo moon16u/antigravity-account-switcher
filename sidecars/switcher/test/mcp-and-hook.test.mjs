@@ -34,7 +34,7 @@ import {
   writeQuotaAlertSnapshot,
   writeQuotaRefreshTrigger,
 } from '../quota-guard.mjs';
-import { loadQuotaSnapshots, projectQuotaSummary, upsertQuotaSnapshot } from '../quota-snapshots.mjs';
+import { createQuotaService, loadQuotaSnapshots, projectQuotaSummary, upsertQuotaSnapshot } from '../quota-snapshots.mjs';
 import {
   resolveAgentApiCommand,
   resumeConversationAfterRelaunch,
@@ -508,6 +508,7 @@ test('syncOnboardingLastLoginUsername updates existing onboarding keys safely an
   );
   const resA = syncOnboardingLastLoginUsername('  new@example.com  ', {}, 'linux', { storagePath: storageA });
   assert.deepEqual(resA, { updated: true, reason: 'UPDATED' });
+  if (process.platform !== 'win32') assert.equal(lstatSync(storageA).mode & 0o777, 0o600);
   const parsedA = JSON.parse(readFileSync(storageA, 'utf8'));
   assert.equal(parsedA['agy.onboarding.lastLoginUsername'], 'new@example.com');
   assert.equal(parsedA['agy.onboarding.lastLoginIsGcpTos'], 'false');
@@ -888,7 +889,7 @@ function mcpFixture(t, overrides = {}) {
   return { paths, env, active, add, jobs, rpc, call, snapshot };
 }
 
-test('MCP stdio initializes at 0.8.4 and supports newline and Content-Length framing', (t) => {
+test('MCP stdio initializes at 0.8.5 and supports newline and Content-Length framing', (t) => {
   const { paths, env } = makeSandbox(t);
   saveGuardSettings(paths, { inPlaceSwitchEnabled: false });
   importAccount(paths, { credentialText: makeSampleToken('stdio@example.com') });
@@ -902,7 +903,7 @@ test('MCP stdio initializes at 0.8.4 and supports newline and Content-Length fra
   const { rest, messages } = parseJsonRpcBuffer(runStdio(MCP_SERVER_PATH, input, env, paths.dataDir));
   assert.equal(rest.length, 0);
   assert.deepEqual(messages.map(m => [m.msg.id, m.framing]), [[1, 'line'], [2, 'line'], [3, 'content-length']]);
-  assert.equal(messages[0].msg.result.serverInfo.version, '0.8.4');
+  assert.equal(messages[0].msg.result.serverInfo.version, '0.8.5');
   assert.equal(messages[1].msg.result.tools.length, 4);
   const switchTool = messages[1].msg.result.tools.find(tool => tool.name === 'switch_account');
   assert.match(switchTool.description, /Agent Autonomous Switch \(autoSwitchEnabled\) in Advanced Settings/);
@@ -1101,4 +1102,56 @@ test('quota-hook rejects malformed/prototype IDs, accepts colon/dot IDs, and bou
   const prefixed = evaluateHookInput({ conversationId: 'ws:conv.1234' }, env);
   const prefixedText = prefixed.injectSteps[0].systemMessage.systemMessage;
   assert.match(prefixedText, /conversationId: "ws:conv\.1234"/);
+});
+
+
+test('MCP get_quota passes public accounts and one shared snapshot store to all projections', async (t) => {
+  const getAccountUsage = t.mock.fn(async () => ({ usage: null }));
+  const { add, active, call, snapshot } = mcpFixture(t, { quotaService: { getAccountUsage } });
+  const backup = add('backup');
+  snapshot(backup, geminiQuota(0.64), new Date().toISOString());
+  await call('get_quota', { includeAll: true });
+  const calls = getAccountUsage.mock.calls.map(call => call.arguments[0]);
+  assert.deepEqual(calls.map(args => args.id), [active.id, backup.id]);
+  for (const args of calls) {
+    assert.equal(args.account.id, args.id);
+    assert.equal(args.account.email, '');
+    assert.equal(args.account.tokenRaw, undefined);
+    assert.equal(args.snapshots, calls[0].snapshots);
+    assert.equal(args.snapshots.accounts[backup.id].accountId, backup.id);
+  }
+});
+
+test('preloaded quota projections need no vault or snapshot files and validate the account ID', async (t) => {
+  const { paths, active, add, snapshot } = mcpFixture(t);
+  const backup = add('other');
+  snapshot(backup, geminiQuota(0.73), new Date().toISOString());
+  const snapshots = loadQuotaSnapshots(paths);
+  const service = createQuotaService({ paths });
+  unlinkSync(paths.vaultPath);
+  unlinkSync(paths.quotaSnapshotsPath);
+  const args = { id: backup.id, account: backup, snapshots };
+  const usage = await service.getAccountUsage(args);
+  assert.equal(usage.source, 'snapshot');
+  assert.equal(usage.usage.groups[0].buckets[0].remainingFraction, 0.73);
+  await assert.rejects(service.getAccountUsage({ ...args, account: active }), /ACCOUNT_NOT_FOUND/);
+});
+
+test('cached quota preserves the original snapshot until the tier changes or a fresh RPC completes', async (t) => {
+  const { paths, active } = mcpFixture(t);
+  const rpc = t.mock.fn(async () => geminiQuota(0.42));
+  const service = createQuotaService({ paths, callLsRpcFn: rpc });
+  const opts = { accountId: active.id, tierName: 'Pro' };
+  await service.fetchActiveQuota({ ...opts, syncSource: 'capture' });
+  const snapshot = () => loadQuotaSnapshots(paths).accounts[active.id];
+  const before = lstatSync(paths.quotaSnapshotsPath);
+  await service.fetchActiveQuota({ ...opts, syncSource: 'mcp' });
+  assert.equal(snapshot().syncSource, 'capture');
+  assert.equal(lstatSync(paths.quotaSnapshotsPath).ino, before.ino);
+  await service.fetchActiveQuota({ ...opts, tierName: 'Ultra' });
+  assert.equal(snapshot().tierName, 'Ultra');
+  assert.equal(rpc.mock.callCount(), 1);
+  await service.fetchActiveQuota({ ...opts, tierName: 'Ultra', forceRefresh: true, syncSource: 'manual' });
+  assert.equal(rpc.mock.callCount(), 2);
+  assert.equal(snapshot().syncSource, 'manual');
 });

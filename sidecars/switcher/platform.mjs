@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   readdirSync,
@@ -167,8 +168,8 @@ export function resolveWindowsDirs(env = process.env, runtime = detectRuntime(en
     };
   }
 
-  const ovApp = normalizeWinOrWslOverride(env?.ANTIGRAVITY_WIN_APPDATA);
-  const ovLocal = normalizeWinOrWslOverride(env?.ANTIGRAVITY_WIN_LOCALAPPDATA);
+  const ovApp = normalizeWinOrWslOverride(env?.ANTIGRAVITY_WIN_APPDATA?.trim() || env?.APPDATA);
+  const ovLocal = normalizeWinOrWslOverride(env?.ANTIGRAVITY_WIN_LOCALAPPDATA?.trim() || env?.LOCALAPPDATA);
   let appDataWsl = ovApp.wsl;
   let localAppDataWsl = ovLocal.wsl;
 
@@ -348,7 +349,8 @@ export function syncOnboardingLastLoginUsername(
 
   const tmpPath = join(dirname(targetPath), `.tmp-onboarding-${randomUUID()}`);
   try {
-    writeFileSync(tmpPath, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' });
+    writeFileSync(tmpPath, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(tmpPath, 0o600);
     renameSync(tmpPath, targetPath);
     return { updated: true, reason: 'UPDATED' };
   } catch {

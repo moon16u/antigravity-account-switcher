@@ -1159,11 +1159,13 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
 
   const effectiveEnv = { ...env };
   const ctx = job.context && typeof job.context === 'object' ? job.context : {};
-  if (!effectiveEnv.APPDATA && typeof ctx.appData === 'string' && ctx.appData) {
-    effectiveEnv.APPDATA = ctx.appData;
+  if (typeof ctx.appData === 'string' && ctx.appData) {
+    effectiveEnv.APPDATA ||= ctx.appData;
+    effectiveEnv.ANTIGRAVITY_WIN_APPDATA ||= ctx.appData;
   }
-  if (!effectiveEnv.LOCALAPPDATA && typeof ctx.localAppData === 'string' && ctx.localAppData) {
-    effectiveEnv.LOCALAPPDATA = ctx.localAppData;
+  if (typeof ctx.localAppData === 'string' && ctx.localAppData) {
+    effectiveEnv.LOCALAPPDATA ||= ctx.localAppData;
+    effectiveEnv.ANTIGRAVITY_WIN_LOCALAPPDATA ||= ctx.localAppData;
   }
   if (
     !effectiveEnv.ANTIGRAVITY_SWITCHER_RELAUNCH_EXE &&

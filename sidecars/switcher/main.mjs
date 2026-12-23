@@ -28,10 +28,11 @@ import {
   getVaultKeySource,
   isSwitchLockActive,
   listPublicAccounts,
+  loadVault,
   maskEmail,
   normalizeEmail,
   prepareSwitchJob,
-  readActiveToken,
+  readActiveTokenAsync,
   readLastSwitchResult,
   readRecentLogs,
   releaseSwitchLock,
@@ -290,29 +291,35 @@ export async function createApp(options = {}) {
     });
   }
 
-  async function buildStatePayload({ revealEmails = false, forceMemoryRefresh = false } = {}) {
-    const active = readActiveToken(paths, env, tokenStoreOpts);
-    const settings = toEffectiveSettings(loadGuardSettings(paths));
-    const [lsUser, memoryUsage] = await Promise.all([
+  async function buildStatePayload({ revealEmails = false, forceMemoryRefresh = false, updatedSettings } = {}) {
+    const settings = updatedSettings ?? toEffectiveSettings(loadGuardSettings(paths));
+    const [active, lsUser, memoryUsage] = await Promise.all([
+      readActiveTokenAsync(paths, env, tokenStoreOpts),
       getUserStatus(),
       settings.inPlaceSwitchEnabled ? memoryMonitor.sample({ forceRefresh: forceMemoryRefresh }).catch(() => null) : null,
     ]);
     const effectiveActiveEmail = normalizeEmail((lsUser.lsConnected ? lsUser.email : '') || active.email);
     const activeTierName = lsUser.lsConnected ? lsUser.tierName : '';
+    const vault = loadVault(paths, env);
     if (lsUser.lsConnected && lsUser.email && activeTierName) {
       try {
-        syncActiveAccountTier(paths, { email: lsUser.email, tierName: activeTierName, env });
+        syncActiveAccountTier(paths, { email: lsUser.email, tierName: activeTierName, env, vault });
       } catch {
         // Best-effort tier persistence; do not fail state read
       }
     }
-    const accounts = listPublicAccounts(paths, effectiveActiveEmail, { revealEmails, activeTierName, env });
+    const accounts = listPublicAccounts(paths, effectiveActiveEmail, { revealEmails, activeTierName, env, vault });
     stateIdentity = {
       tokenEmail: active.email,
       activeId: accounts.find(a => a.isActive)?.id,
       activeEmail: effectiveActiveEmail,
       activeTierName,
     };
+    const quotaAlert = updatedSettings
+      ? await refreshQuotaAlertSnapshot({ syncSource: 'settings' }, {
+          settings, lsUser, activeEmail: effectiveActiveEmail, accounts,
+        })
+      : readQuotaAlertSnapshot(paths);
     let logs = [];
     try { logs = readRecentLogs(paths, 30); } catch {}
     return {
@@ -325,20 +332,22 @@ export async function createApp(options = {}) {
       inPlaceSwitchAvailable: inPlaceFeatureEnabled,
       memoryUsage,
       pluginVersion: runningPluginVersion,
-      quotaAlert: readQuotaAlertSnapshot(paths),
+      quotaAlert,
       lastSwitchResult: readLastSwitchResult(paths),
       switching: isSwitchLockActive(paths),
     };
   }
 
-  function refreshQuotaAlertSnapshot({ forceRefresh = false, syncSource = 'manual' } = {}) {
+  function refreshQuotaAlertSnapshot({ forceRefresh = false, syncSource = 'manual' } = {}, context) {
     pendingRefresh = pendingRefresh.then(async () => {
-      const settings = loadGuardSettings(paths);
+      const settings = context?.settings ?? loadGuardSettings(paths);
       if (syncSource === 'hook_trigger' && !settings.alertEnabled) return readQuotaAlertSnapshot(paths);
-      const lsUser = await getUserStatus();
+      const lsUser = context?.lsUser ?? await getUserStatus();
       if (!lsUser.lsConnected) return readQuotaAlertSnapshot(paths);
-      const activeEmail = normalizeEmail(lsUser.email) || readActiveToken(paths, env, tokenStoreOpts).email;
-      const accounts = listPublicAccounts(paths, activeEmail, { activeTierName: lsUser.tierName, env });
+      const activeEmail = context?.activeEmail ?? (
+        normalizeEmail(lsUser.email) || (await readActiveTokenAsync(paths, env, tokenStoreOpts)).email
+      );
+      const accounts = context?.accounts ?? listPublicAccounts(paths, activeEmail, { activeTierName: lsUser.tierName, env });
       const activeAccount = accounts.find((acc) => acc.isActive);
       let summary;
       const activeAccountId = activeAccount?.id || '';
@@ -426,7 +435,7 @@ export async function createApp(options = {}) {
         if (lsUser.lsConnected) {
           try {
             // The credential file can still belong to the previous LS user.
-            const activeEmail = normalizeEmail(lsUser.email) || readActiveToken(paths, env, tokenStoreOpts).email;
+            const activeEmail = normalizeEmail(lsUser.email) || (await readActiveTokenAsync(paths, env, tokenStoreOpts)).email;
             if (listPublicAccounts(paths, activeEmail, { env }).some((acc) => acc.id === saved.id && acc.isActive)) {
               await quotaService.fetchActiveQuota({
                 accountId: saved.id, tierName: lsUser.tierName, syncSource: 'capture', forceRefresh: true,
@@ -448,11 +457,11 @@ export async function createApp(options = {}) {
 
   app.api(
     '/api/accounts/best',
-    (data) => {
+    async (data) => {
       const blocked = requireSecurityGate(readLimit);
       if (blocked) return blocked;
       try {
-        const active = readActiveToken(paths, env, tokenStoreOpts);
+        const active = await readActiveTokenAsync(paths, env, tokenStoreOpts);
         // Reuse the panel's last LS identity while the local credential still matches.
         const identity = stateIdentity?.tokenEmail === active.email ? stateIdentity : null;
         const activeEmail = identity?.activeEmail || active.email;
@@ -524,7 +533,7 @@ export async function createApp(options = {}) {
       try {
         // A known inactive account can be projected without probing the LS.
         // Recheck identity before attributing a live summary to any account.
-        const active = readActiveToken(paths, env, tokenStoreOpts);
+        const active = await readActiveTokenAsync(paths, env, tokenStoreOpts);
         const activeId = stateIdentity && stateIdentity.tokenEmail === active.email
           ? stateIdentity.activeId
           : active.email && listPublicAccounts(paths, active.email, { env }).find(a => a.isActive)?.id;
@@ -638,7 +647,7 @@ export async function createApp(options = {}) {
       const lsUser = await getUserStatus();
       if (lsUser.lsConnected) {
         try {
-          const activeEmail = normalizeEmail(lsUser.email) || readActiveToken(paths, env, tokenStoreOpts).email;
+          const activeEmail = normalizeEmail(lsUser.email) || (await readActiveTokenAsync(paths, env, tokenStoreOpts)).email;
           const activeAccount = listPublicAccounts(paths, activeEmail, { env }).find((acc) => acc.isActive);
           await quotaService.capturePreSwitchSnapshot({ accountId: activeAccount?.id || '', tierName: lsUser.tierName });
         } catch {
@@ -797,8 +806,7 @@ export async function createApp(options = {}) {
         }
         const nextSettings = toEffectiveSettings(saveGuardSettings(paths, patch));
         if (!nextSettings.inPlaceSwitchEnabled) memoryMonitor.invalidate?.();
-        await refreshQuotaAlertSnapshot({ syncSource: 'settings' });
-        const state = await buildStatePayload({ revealEmails: Boolean(data?.revealEmails) });
+        const state = await buildStatePayload({ revealEmails: Boolean(data?.revealEmails), updatedSettings: nextSettings });
         return jsonResponse({
           ...state,
           settings: nextSettings,

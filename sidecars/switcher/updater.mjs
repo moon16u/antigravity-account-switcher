@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   accessSync,
@@ -12,8 +12,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import { assertInsideDir } from './token-store.mjs';
+
+const execFileAsync = promisify(execFile);
+const gunzipAsync = promisify(gunzip);
 
 export const REPO_OWNER = 'moon16u';
 export const REPO_NAME = 'antigravity-account-switcher';
@@ -326,7 +330,8 @@ export function parseTarArchive(tarBuffer) {
     if (relParts.length === 0) {
       throw new Error('UPDATE_ARCHIVE_INVALID');
     }
-    if (relParts[0] === '.git' || relParts[0] === '.github') continue;
+    const topSegment = relParts[0].toLowerCase();
+    if (topSegment === '.git' || topSegment === '.github') continue;
     files.set(relParts.join('/'), entry.content);
   }
   return { topDir, files };
@@ -500,11 +505,19 @@ function writeFileAtomically(pluginRoot, relPath, content) {
   }
 }
 
-function updateViaGit(pluginRoot, targetTag, execFn, timeoutMs) {
+async function updateViaGit(pluginRoot, targetTag, execFn, timeoutMs) {
   const opts = { cwd: pluginRoot, timeout: timeoutMs, windowsHide: true, encoding: 'utf8', stdio: 'pipe' };
+  const useAsyncExec = execFn === undefined || execFn === execFileSync;
+  const runGit = async (args) => {
+    if (useAsyncExec) {
+      const result = await execFileAsync('git', args, opts);
+      return String(result?.stdout ?? '');
+    }
+    return String((await execFn('git', args, opts)) ?? '');
+  };
   let status;
   try {
-    status = String(execFn('git', ['status', '--porcelain'], opts) || '').trim();
+    status = (await runGit(['status', '--porcelain'])).trim();
   } catch {
     throw new Error('UPDATE_GIT_STATUS_FAILED');
   }
@@ -512,28 +525,28 @@ function updateViaGit(pluginRoot, targetTag, execFn, timeoutMs) {
     throw new Error('UPDATE_DIRTY_WORKTREE');
   }
   try {
-    execFn('git', ['fetch', '--tags', 'origin'], opts);
+    await runGit(['fetch', '--tags', 'origin']);
   } catch {
     throw new Error('UPDATE_GIT_FETCH_FAILED');
   }
 
   let currentBranch = '';
   try {
-    currentBranch = String(execFn('git', ['symbolic-ref', '--short', 'HEAD'], opts) || '').trim();
+    currentBranch = (await runGit(['symbolic-ref', '--short', 'HEAD'])).trim();
   } catch {
     currentBranch = '';
   }
 
   if (currentBranch) {
     try {
-      execFn('git', ['merge', '--ff-only', `refs/tags/${targetTag}`], opts);
+      await runGit(['merge', '--ff-only', `refs/tags/${targetTag}`]);
       return;
     } catch {
       throw new Error('UPDATE_GIT_FF_FAILED');
     }
   }
   try {
-    execFn('git', ['checkout', '--detach', `refs/tags/${targetTag}`], opts);
+    await runGit(['checkout', '--detach', `refs/tags/${targetTag}`]);
   } catch {
     throw new Error('UPDATE_GIT_CHECKOUT_FAILED');
   }
@@ -545,7 +558,7 @@ async function updateViaArchive(pluginRoot, targetTag, fetchFn, timeoutMs, maxAr
 
   let tarBuf;
   try {
-    tarBuf = gunzipSync(gzipBuf, { maxOutputLength: MAX_EXTRACTED_BYTES });
+    tarBuf = await gunzipAsync(gzipBuf, { maxOutputLength: MAX_EXTRACTED_BYTES });
   } catch {
     throw new Error('UPDATE_ARCHIVE_INVALID');
   }
@@ -629,7 +642,7 @@ export async function applyPluginUpdate({
   }
 
   if (installMethod === 'git') {
-    updateViaGit(root, resolvedTag, execFn, timeoutMs);
+    await updateViaGit(root, resolvedTag, execFn, timeoutMs);
   } else {
     if (typeof fetchFn !== 'function') {
       throw new Error('UPDATE_FETCH_UNAVAILABLE');

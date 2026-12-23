@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import {
   chmodSync,
   existsSync,
@@ -63,6 +65,7 @@ import {
   stopWindowsOrWslAntigravity,
 } from '../switcher-worker.mjs';
 import {
+  clearActiveTokenCache,
   clearWindowsKeyringEntry,
   decodeMacKeychainSecret,
   decodeWindowsCredentialBlob,
@@ -74,6 +77,7 @@ import {
   MAX_CREDENTIAL_BYTES,
   mergeUnifiedPayload,
   readActiveTokenRaw,
+  readActiveTokenRawAsync,
   readWindowsKeyringEntry,
   removeActiveTokenRaw,
   shouldClearWindowsKeyring,
@@ -98,6 +102,7 @@ import {
   normalizeProjectId,
   prepareSwitchJob,
   readActiveToken,
+  readActiveTokenAsync,
   removeAccount,
   renameAccount,
   resolvePaths,
@@ -1635,7 +1640,7 @@ test('Windows credential readers stop on an explicit result and fall back only o
   }
 });
 
-test('Windows state reads stay file-only and only explicit actions can read a missing token from the keyring', (t) => {
+test('Windows state stays file-only while explicit saves prefer Credential Manager and tolerate blocked reads', (t) => {
   const { paths } = makeSandbox(t);
   const keyringPaths = { ...paths, useKeyring: true, useVaultKeyring: true, useTokenKeyring: true };
   const absent = { present: false, raw: '', source: 'none' };
@@ -1664,8 +1669,19 @@ test('Windows state reads stay file-only and only explicit actions can read a mi
 
   const fileToken = makeSampleToken('file@example.com');
   writeFileSync(paths.tokenPath, fileToken);
-  assert.deepEqual(readActiveTokenRaw(keyringPaths, {}, onDemand), { present: true, raw: fileToken, source: 'file' });
+  assert.deepEqual(readActiveTokenRaw(keyringPaths, {}, opts), { present: true, raw: fileToken, source: 'file' });
   assert.equal(calls, 2);
+  assert.equal(readActiveTokenRaw(keyringPaths, {}, onDemand).oversize, true);
+  raw = makeSampleToken('new@example.com');
+  assert.deepEqual(readActiveTokenRaw(keyringPaths, {}, onDemand), { present: true, raw, source: 'keyring' });
+  const read = result => readActiveTokenRaw(keyringPaths, {}, { ...onDemand, winKeyringRead: () => result });
+  assert.equal(read({ ok: true, found: false }).raw, fileToken);
+  assert.equal(read({ blocked: true }).raw, fileToken);
+  unlinkSync(paths.tokenPath);
+  writeFileSync(paths.unifiedTokenPath, fileToken);
+  assert.equal(read({ blocked: true }).raw, fileToken);
+  unlinkSync(paths.unifiedTokenPath);
+  assert.deepEqual(read({ blocked: true }), { present: false, raw: '', source: 'keyring', blocked: true });
 });
 
 test('Windows capture distinguishes a blocked read from a missing account and saves a keyring token', (t) => {
@@ -1678,11 +1694,13 @@ test('Windows capture distinguishes a blocked read from a missing account and sa
   assert.throws(() => capture({ ok: true, found: false, raw: '' }), { message: 'NO_ACTIVE_CREDENTIAL' });
   assert.equal(existsSync(paths.vaultPath), false);
   const raw = makeSampleToken('windows@example.com');
+  const stale = makeSampleToken('stale@example.com');
+  writeFileSync(paths.tokenPath, stale);
   const saved = capture({ ok: true, found: true, raw });
   const [account] = loadVault(paths).accounts;
   assert.equal(account.id, saved.id);
   assert.deepEqual(JSON.parse(account.tokenRaw), JSON.parse(raw));
-  assert.equal(existsSync(paths.tokenPath), false);
+  assert.equal(readFileSync(paths.tokenPath, 'utf8'), stale);
 });
 
 test('Windows new-login backs up the keyring session before restart', (t) => {
@@ -1777,7 +1795,7 @@ test('token-store: Windows cmdkey clear + file handoff and Darwin/Linux keyring 
   failWrite = false;
   keyringValue = makeSampleToken('both@example.com', '1//both-555');
   const rmMac = removeActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: backend });
-  assert.deepEqual(rmMac, { keyringRemoved: true, keyringState: 'na', fileRemoved: true });
+  assert.deepEqual(rmMac, { keyringRemoved: true, keyringState: 'cleared', fileRemoved: true });
   assert.equal(keyringValue, '');
   assert.equal(existsSync(paths.tokenPath), false);
 });
@@ -1874,7 +1892,7 @@ test('token-store: Antigravity 2.40+ unified keyring routing, go-keyring encodin
   store.set(KEYRING_USER_UNIFIED, 'stale-unified');
   store.set(KEYRING_USER, 'stale');
   const rmRes = removeActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: unifiedBackend });
-  assert.deepEqual(rmRes, { keyringRemoved: true, keyringState: 'na', fileRemoved: false });
+  assert.deepEqual(rmRes, { keyringRemoved: true, keyringState: 'cleared', fileRemoved: false });
   assert.equal(store.size, 0);
   assert.equal(hasUnifiedSessionMarker(paths), false);
 
@@ -1897,7 +1915,7 @@ test('token-store: Antigravity 2.40+ unified keyring routing, go-keyring encodin
     runtime: 'darwin',
     keyringBackend: partialFailBackend,
   });
-  assert.deepEqual(fallbackWriteRes, { target: 'file', keyringCleared: true, keyringState: 'cleared', slot: 'unified' });
+  assert.deepEqual(fallbackWriteRes, { target: 'file', keyringCleared: true, keyringState: 'failed', slot: 'unified' });
   assert.equal(partialFailStore.has(KEYRING_USER), false);
 
   // Windows read & clear with includeUnified=true includes unified targets and honors unifiedFirst ordering.
@@ -3154,4 +3172,135 @@ test('guard rows stay flush-left and enforce parent-child UI and quota threshold
   const revertedAlert = readQuotaAlertSnapshot(paths);
   assert.equal(revertedAlert.softThresholdPercent, 10);
   assert.equal(revertedAlert.hardFloorPercent, 10);
+});
+
+
+test('async token reads await custom keyrings, check both slots, and never cache mock or file values', async (t) => {
+  const { paths } = makeSandbox(t);
+  paths.useTokenKeyring = true;
+  const seen = [];
+  let value = makeSampleToken('async@example.com');
+  const opts = {
+    runtime: 'darwin',
+    keyringBackend: {
+      async read(user) {
+        seen.push(user);
+        if (user === KEYRING_USER) throw new Error('unavailable');
+        return value;
+      },
+    },
+  };
+  assert.equal((await readActiveTokenAsync(paths, {}, opts)).email, 'async@example.com');
+  assert.deepEqual(seen, [KEYRING_USER, KEYRING_USER_UNIFIED]);
+  value = '测'.repeat(MAX_CREDENTIAL_BYTES / 2);
+  assert.equal((await readActiveTokenRawAsync(paths, {}, opts)).oversize, true);
+  value = '';
+  for (const email of ['first@example.com', 'second@example.com']) {
+    writeFileSync(paths.tokenPath, makeSampleToken(email));
+    assert.equal((await readActiveTokenAsync(paths, {}, opts)).email, email);
+  }
+  opts.keyringBackend = { read: () => makeSampleToken('sync@example.com') };
+  assert.deepEqual(await readActiveTokenAsync(paths, {}, opts), readActiveToken(paths, {}, opts));
+});
+
+test('secret-tool reads share a five-second cache across async and sync calls and invalidate on mutation', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { root, paths } = makeSandbox(t);
+  paths.useTokenKeyring = true;
+  clearActiveTokenCache();
+  t.after(clearActiveTokenCache);
+  const env = { PATH: root, DBUS_SESSION_BUS_ADDRESS: 'test', VALUE: 'first' };
+  const opts = { runtime: 'linux' };
+  let now = 10000;
+  t.mock.method(Date, 'now', () => now);
+  writeFileSync(join(root, 'secret-tool'), '#!/bin/sh\n[ "$1" = lookup ] && echo "$VALUE"\n', { mode: 0o700 });
+  const read = () => readActiveTokenRaw(paths, env, opts).raw;
+  const readAsync = async () => (await readActiveTokenRawAsync(paths, env, opts)).raw;
+  const pending = readAsync();
+  assert.equal(await Promise.race([pending, new Promise(resolve => setImmediate(resolve, 'pending'))]), 'pending');
+  assert.equal(await pending, 'first');
+  env.VALUE = 'second';
+  now += 4999;
+  assert.equal(read(), 'first');
+  assert.equal((await readActiveTokenRawAsync(paths, env, { ...opts, bypassCache: true })).raw, 'second');
+  assert.equal(readActiveTokenRaw(paths, env, { ...opts, keyringBackend: { read: () => 'mock' } }).raw, 'mock');
+  now++;
+  assert.equal(read(), 'second');
+  env.VALUE = 'third';
+  assert.equal(await readAsync(), 'second');
+  writeActiveTokenRaw(paths, '{}', env, { ...opts, keyringBackend: { write() {} } });
+  assert.equal(await readAsync(), 'third');
+  env.VALUE = 'fourth';
+  removeActiveTokenRaw(paths, env, { ...opts, keyringBackend: { remove: () => true } });
+  assert.equal(read(), 'fourth');
+  clearActiveTokenCache();
+  const stale = readAsync();
+  clearActiveTokenCache();
+  env.VALUE = 'fifth';
+  assert.equal(await stale, 'fourth');
+  assert.equal(read(), 'fifth');
+});
+
+test('keyring cleanup reports absent and failed on both file fallback and removal', (t) => {
+  const { paths } = makeSandbox(t);
+  paths.useTokenKeyring = true;
+  for (const runtime of ['darwin', 'linux']) {
+    const env = { DBUS_SESSION_BUS_ADDRESS: 'test' };
+    for (const state of ['absent', 'failed']) {
+      const keyringBackend = {
+        write() { throw new Error('write failed'); },
+        remove() {
+          if (state === 'failed') throw new Error('remove failed');
+          return false;
+        },
+      };
+      const opts = { runtime, keyringBackend };
+      assert.deepEqual(writeActiveTokenRaw(paths, '{}', env, opts), {
+        target: 'file', keyringCleared: false, keyringState: state, slot: 'legacy',
+      });
+      assert.deepEqual(removeActiveTokenRaw(paths, env, opts), {
+        keyringRemoved: false, keyringState: state, fileRemoved: true,
+      });
+    }
+  }
+});
+
+test('a successful keyring write still reports failure to clear the inactive slot', (t) => {
+  const { paths } = makeSandbox(t);
+  paths.useTokenKeyring = true;
+  const keyringBackend = {
+    supportsSlots: true,
+    write() {},
+    remove() { throw new Error('locked'); },
+  };
+  const result = writeActiveTokenRaw(paths, '{}', {}, { runtime: 'darwin', keyringBackend });
+  assert.equal(result.target, 'keyring');
+  assert.equal(result.keyringState, 'failed');
+  assert.equal(existsSync(paths.tokenPath), false);
+});
+
+test('settings updates reuse one status RPC and vault read for tier sync, quota and state', async (t) => {
+  const { env, paths } = makeSandbox(t);
+  const email = 'current@example.com';
+  const active = savedAccount(paths, email);
+  const getUserStatus = t.mock.fn(async () => ({ email, tierName: 'Pro', lsConnected: true }));
+  const callLsRpc = t.mock.fn(async () => quotaSummary(0.08));
+  const post = await startQuotaSidecar(t, env, { getUserStatus, callLsRpc, watchTriggers: false });
+  const reads = t.mock.method(fs, 'readFileSync');
+  syncBuiltinESMExports();
+  try {
+    const state = await post('/api/settings/update', { thresholdPercent: 20, revealEmails: true });
+    assert.equal(getUserStatus.mock.callCount(), 1);
+    assert.equal(callLsRpc.mock.callCount(), 1);
+    assert.equal(reads.mock.calls.filter(call => call.arguments[0] === paths.vaultPath).length, 1);
+    assert.equal(state.quotaAlert.activeAccountId, active.id);
+    assert.equal(state.accounts[0].email, email);
+    assert.equal(state.accounts[0].tierName, 'Pro');
+    assert.doesNotMatch(JSON.stringify(state.quotaAlert), /current@example\.com/);
+  } finally {
+    reads.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(loadVault(paths).accounts[0].tierName, 'Pro');
 });

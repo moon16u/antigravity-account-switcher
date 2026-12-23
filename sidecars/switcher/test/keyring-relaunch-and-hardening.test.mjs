@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createMcpHandlers } from '../../../scripts/mcp-server.mjs';
-import { shouldUseVaultKeyring } from '../key-store.mjs';
+import { createVaultKeyBackend, shouldUseVaultKeyring } from '../key-store.mjs';
 import { createApp } from '../main.mjs';
-import { relaunchAntigravity, spawnDetachedWorker, syncOnboardingLastLoginUsername } from '../platform.mjs';
+import { relaunchAntigravity, resolveWindowsDirs, spawnDetachedWorker, syncOnboardingLastLoginUsername } from '../platform.mjs';
 import { notifyWindowsSwitchFailure, runWorker } from '../switcher-worker.mjs';
 import {
+  clearWindowsHelperCache,
   clearWindowsKeyringEntry,
   clearWindowsKeyringEntryDetailed,
   isUnifiedSessionActive,
@@ -17,6 +18,7 @@ import {
   readActiveTokenRaw,
   readWindowsKeyringEntry,
   removeActiveTokenRaw,
+  resolveWindowsHelperExecutable,
   shouldClearWindowsKeyring,
   shouldUseOsKeyring,
   WIN_CRED_TARGET,
@@ -426,7 +428,7 @@ test('dual-slot unified login: detection, priority read/fallback, write cleanup,
   writeFileSync(krPaths.tokenPath, legacyTok, 'utf8');
   writeFileSync(krPaths.unifiedTokenPath, unifiedTok, 'utf8');
   const rmRes = removeActiveTokenRaw(krPaths, {}, { runtime: 'darwin', keyringBackend: dualBackend });
-  assert.deepEqual(rmRes, { keyringRemoved: true, keyringState: 'na', fileRemoved: true });
+  assert.deepEqual(rmRes, { keyringRemoved: true, keyringState: 'cleared', fileRemoved: true });
   assert.equal(slots.size, 0);
   assert.equal(existsSync(krPaths.tokenPath), false);
   assert.equal(existsSync(krPaths.unifiedTokenPath), false);
@@ -681,4 +683,106 @@ test('syncOnboardingLastLoginUsername preserves existing non-GCP lastLoginIsGcpT
   const parsed = JSON.parse(readFileSync(storagePath, 'utf8'));
   assert.equal(parsed['agy.onboarding.lastLoginUsername'], 'next@example.com');
   assert.equal(parsed['agy.onboarding.lastLoginIsGcpTos'], false);
+});
+
+
+test('Windows helper resolution excludes the working directory, links and unsafe PATH entries', (t) => {
+  const { root, dataDir, geminiDir } = makeSandbox(t);
+  const system32 = join(root, 'System32');
+  const env = {
+    SystemRoot: root,
+    Path: ['', '.', 'relative', dataDir + '/.', geminiDir, root].join(';'),
+    PATHEXT: '.BAT;.COM;.EXE',
+  };
+  const resolve = name => resolveWindowsHelperExecutable(name, env, { cwd: dataDir.toUpperCase() });
+  writeFileSync(join(dataDir, 'python.exe'), '');
+  writeFileSync(join(geminiDir, 'python.bat'), '');
+  mkdirSync(join(geminiDir, 'python.com'));
+  if (process.platform !== 'win32') symlinkSync(join(dataDir, 'python.exe'), join(geminiDir, 'python.exe'));
+  assert.equal(resolve('python'), '');
+  for (const name of ['python', 'py', 'python3', 'pwsh']) {
+    writeFileSync(join(root, name + '.exe'), '');
+    assert.equal(resolve(name), join(root, name + '.exe'));
+  }
+  writeFileSync(join(root, 'py.com'), '');
+  assert.equal(resolve('py'), join(root, 'py.com'));
+  assert.equal(resolve('powershell.exe'), join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'));
+  assert.equal(resolve('../python'), '');
+  assert.equal(resolveWindowsHelperExecutable('powershell.exe', { SystemRoot: '.' }), '');
+  assert.equal(resolveWindowsHelperExecutable('py', { PATH: root, PATHEXT: '.cmd' }), '');
+});
+
+test('every Windows token and vault helper receives a safe working directory and environment', (t) => {
+  const { root } = makeSandbox(t);
+  const system32 = join(root, 'System32');
+  mkdirSync(system32);
+  const env = { SystemRoot: root, NoDefaultCurrentDirectoryInExePath: '0' };
+  const calls = [];
+  const execFn = (bin, args, opts) => {
+    calls.push({ bin, opts });
+    if (bin.endsWith('cmdkey.exe')) return '';
+    throw new Error('unavailable');
+  };
+  const vault = createVaultKeyBackend('win32', env, { execFn });
+  vault.read();
+  vault.write('ab'.repeat(32));
+  vault.remove();
+  readWindowsKeyringEntry(env, { execFn });
+  clearWindowsKeyringEntryDetailed(env, { execFn });
+  assert.equal(calls.length, 25);
+  for (const { opts } of calls) {
+    assert.equal(opts.cwd, system32);
+    assert.notEqual(opts.cwd, process.cwd());
+    assert.equal(opts.env.NoDefaultCurrentDirectoryInExePath, '1');
+  }
+  assert.equal(env.NoDefaultCurrentDirectoryInExePath, '0');
+});
+
+test('real helper execution skips CWD and reuses the successful interpreter across stores', {
+  skip: process.platform === 'win32',
+}, (t) => {
+  const { root, dataDir, geminiDir } = makeSandbox(t);
+  const log = join(root, 'calls');
+  const env = { PATH: [dataDir, geminiDir].join(';'), PATHEXT: '.EXE', SystemRoot: root, LOG: log };
+  const originalCwd = process.cwd();
+  clearWindowsHelperCache();
+  t.after(clearWindowsHelperCache);
+  const script = '#!/bin/sh\necho "$0" >> "$LOG"\n';
+  writeFileSync(join(dataDir, 'python.exe'), script + 'echo CRED_NOT_FOUND\n', { mode: 0o700 });
+  const python = join(geminiDir, 'python.exe');
+  const pwsh = join(geminiDir, 'pwsh.exe');
+  writeFileSync(python, script + 'exit 1\n', { mode: 0o700 });
+  writeFileSync(pwsh, script + 'echo CRED_NOT_FOUND\n', { mode: 0o700 });
+  try {
+    process.chdir(dataDir);
+    assert.equal(readWindowsKeyringEntry(env).backend, 'pwsh');
+    assert.equal(createVaultKeyBackend('win32', env).read().backend, 'pwsh');
+    clearWindowsHelperCache();
+    assert.equal(readWindowsKeyringEntry(env).backend, 'pwsh');
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), [python, pwsh, pwsh, python, pwsh]);
+  } finally {
+    process.chdir(originalCwd);
+  }
+});
+
+test('WSL workers restore Windows directory overrides and prefer them to PATH discovery', async (t) => {
+  const { paths, env } = makeSandbox(t);
+  const context = { appData: 'D:\\Profiles\\Roaming', localAppData: '/mnt/d/Profiles/Local' };
+  const PATH = '/mnt/c/Users/wrong/AppData/Local/bin';
+  const fallback = resolveWindowsDirs({ PATH, APPDATA: context.appData, LOCALAPPDATA: context.localAppData }, 'wsl');
+  assert.equal(fallback.appDataWsl, '/mnt/d/Profiles/Roaming');
+  assert.equal(fallback.localAppDataWin, 'D:\\Profiles\\Local');
+  for (const override of ['', '/mnt/e/Preferred']) {
+    const { jobPath } = prepareSwitchJob(paths, { mode: 'restart', context, env });
+    let restored;
+    await runWorker(jobPath, { ...env, PATH, SWITCHER_DRY_RUN: '1', ANTIGRAVITY_WIN_APPDATA: override }, '', {}, {
+      runtime: 'wsl',
+      applyCredentialsFn(_paths, _job, _raw, _masked, effectiveEnv) { restored = effectiveEnv; },
+    });
+    assert.equal(restored.APPDATA, context.appData);
+    assert.equal(restored.LOCALAPPDATA, context.localAppData);
+    assert.equal(restored.ANTIGRAVITY_WIN_APPDATA, override || context.appData);
+    assert.equal(restored.ANTIGRAVITY_WIN_LOCALAPPDATA, context.localAppData);
+    assert.equal(resolveWindowsDirs(restored, 'wsl').appData, override || fallback.appData);
+  }
 });

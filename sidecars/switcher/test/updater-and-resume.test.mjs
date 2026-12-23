@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -270,6 +271,172 @@ test('parseTarArchive rejects symlink and hardlink entries before touching disk'
   const parsed = parseTarArchive(paxTar);
   assert.equal(parsed.topDir, 'repo-v0.7.3');
   assert.equal(parsed.files.has('plugin.json'), true);
+});
+
+test('parseTarArchive filters .git and .github entries case-insensitively', () => {
+  const tar = buildTar([
+    { name: 'repo-v0.7.3/', typeflag: '5' },
+    {
+      name: 'repo-v0.7.3/plugin.json',
+      typeflag: '0',
+      content: JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.3' }),
+    },
+    { name: 'repo-v0.7.3/.git/config', typeflag: '0', content: 'git-config' },
+    { name: 'repo-v0.7.3/.GIT/HEAD', typeflag: '0', content: 'git-head' },
+    { name: 'repo-v0.7.3/.Git/index', typeflag: '0', content: 'git-index' },
+    { name: 'repo-v0.7.3/.github/workflows/ci.yml', typeflag: '0', content: 'github-ci' },
+    { name: 'repo-v0.7.3/.GitHub/workflows/ci.yml', typeflag: '0', content: 'github-ci-upper' },
+    { name: 'repo-v0.7.3/.GiThUb/SECURITY.md', typeflag: '0', content: 'github-mixed' },
+  ]);
+
+  const parsed = parseTarArchive(tar);
+  assert.deepEqual([...parsed.files.keys()], ['plugin.json']);
+  assert.equal(parsed.files.get('plugin.json').toString('utf8').includes('0.7.3'), true);
+});
+
+test('applyPluginUpdate awaits custom async execFn on the git update path', async (t) => {
+  const work = makeTempDir(t, 'agy-plugin-git-async-');
+  const pluginDir = join(work, 'plugin');
+  mkdirSync(join(pluginDir, '.git'), { recursive: true });
+  writeFileSync(
+    join(pluginDir, 'plugin.json'),
+    JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.2' })
+  );
+
+  const calls = [];
+  let timerFired = false;
+  const timer = setTimeout(() => {
+    timerFired = true;
+  }, 5);
+  t.after(() => clearTimeout(timer));
+
+  const res = await applyPluginUpdate({
+    pluginRoot: pluginDir,
+    targetTag: 'v0.7.3',
+    execFn: async (bin, args) => {
+      assert.equal(bin, 'git');
+      calls.push(args.join(' '));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (args[0] === 'status') return '';
+      if (args[0] === 'symbolic-ref') return 'main\n';
+      if (args[0] === 'merge') {
+        writeFileSync(
+          join(pluginDir, 'plugin.json'),
+          JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.3' })
+        );
+      }
+      return '';
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.alreadyLatest, false);
+  assert.equal(res.previousVersion, '0.7.2');
+  assert.equal(res.updatedVersion, '0.7.3');
+  assert.equal(res.restartRequired, true);
+  assert.equal(res.installMethod, 'git');
+  assert.deepEqual(calls, [
+    'status --porcelain',
+    'fetch --tags origin',
+    'symbolic-ref --short HEAD',
+    'merge --ff-only refs/tags/v0.7.3',
+  ]);
+  assert.equal(timerFired, true);
+});
+
+test('applyPluginUpdate uses non-blocking async git execution by default', async (t) => {
+  let gitAvailable = true;
+  try {
+    execFileSync('git', ['--version'], { stdio: 'pipe' });
+  } catch {
+    gitAvailable = false;
+  }
+  if (!gitAvailable) {
+    t.skip('git executable is not available');
+    return;
+  }
+
+  const work = makeTempDir(t, 'agy-plugin-git-default-');
+  const originDir = join(work, 'origin.git');
+  const seedDir = join(work, 'seed');
+  const pluginDir = join(work, 'plugin');
+  const runGit = (cwd, args) =>
+    execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+
+  mkdirSync(originDir, { recursive: true });
+  mkdirSync(seedDir, { recursive: true });
+  runGit(work, ['init', '--bare', originDir]);
+  runGit(seedDir, ['init']);
+  runGit(seedDir, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+  runGit(seedDir, ['config', 'user.email', 'updater-test@example.com']);
+  runGit(seedDir, ['config', 'user.name', 'Updater Test']);
+  writeFileSync(
+    join(seedDir, 'plugin.json'),
+    JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.2' })
+  );
+  runGit(seedDir, ['add', 'plugin.json']);
+  runGit(seedDir, ['commit', '-m', 'v0.7.2']);
+  runGit(seedDir, ['remote', 'add', 'origin', originDir]);
+  runGit(seedDir, ['push', '-u', 'origin', 'main']);
+  runGit(work, ['clone', '-b', 'main', originDir, pluginDir]);
+
+  writeFileSync(
+    join(seedDir, 'plugin.json'),
+    JSON.stringify({ name: 'antigravity-account-switcher', version: '0.7.3' })
+  );
+  runGit(seedDir, ['add', 'plugin.json']);
+  runGit(seedDir, ['commit', '-m', 'v0.7.3']);
+  runGit(seedDir, ['tag', 'v0.7.3']);
+  runGit(seedDir, ['push', 'origin', 'main', '--tags']);
+
+  const res = await applyPluginUpdate({ pluginRoot: pluginDir, targetTag: 'v0.7.3' });
+  assert.equal(res.ok, true);
+  assert.equal(res.installMethod, 'git');
+  assert.equal(res.previousVersion, '0.7.2');
+  assert.equal(res.updatedVersion, '0.7.3');
+  assert.equal(res.restartRequired, true);
+  assert.equal(JSON.parse(readFileSync(join(pluginDir, 'plugin.json'), 'utf8')).version, '0.7.3');
+});
+
+test('frontend applies usage cooldown, forced-colors switches, and targeted a11y polish', () => {
+  const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const htmlSource = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const cssSource = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+
+  const toggleStart = appSource.indexOf('function handleUsagePopoverToggle');
+  assert.ok(toggleStart >= 0);
+  const toggleEnd = appSource.indexOf('\n  async function loadAccountUsage', toggleStart);
+  assert.ok(toggleEnd > toggleStart);
+  const toggleBody = appSource.slice(toggleStart, toggleEnd);
+  assert.doesNotMatch(toggleBody, /!account\.isActive/);
+  assert.match(toggleBody, /USAGE_EXPAND_REFRESH_MS/);
+  assert.match(toggleBody, /aria-expanded/);
+  assert.match(toggleBody, /event\.newState === 'open' \? 'true' : 'false'/);
+  assert.match(appSource, /setAttribute\('aria-expanded', 'false'\)/);
+
+  assert.match(
+    cssSource,
+    /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?\.guard-switch\s*\{[\s\S]*?forced-color-adjust:\s*none/
+  );
+  assert.match(cssSource, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?\.guard-switch\[aria-checked="true"\]/);
+  assert.match(cssSource, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?Highlight/);
+  assert.match(cssSource, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?ButtonBorder/);
+
+  assert.match(htmlSource, /<pre[^>]*id="logs-view"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label="[^"]+"/);
+  assert.match(appSource, /logs-view'\)\.setAttribute\('aria-label'/);
+  assert.match(htmlSource, /id="toggle-lang-btn"[^>]*aria-label="[^"]+"/);
+  assert.match(htmlSource, /id="toggle-reveal-btn"[^>]*aria-label="[^"]+"/);
+  assert.match(htmlSource, /id="refresh-btn"[^>]*aria-label="[^"]+"/);
+
+  assert.match(appSource, /dialogOpener/);
+  assert.match(appSource, /opener\.isConnected/);
+  assert.match(appSource, /opener\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
+  assert.match(appSource, /restoreDialogFocus\(\)/);
+
+  assert.doesNotMatch(appSource, /\.innerHTML\b/);
+  assert.doesNotMatch(htmlSource, /\sinnerHTML\s*=/);
+  assert.doesNotMatch(appSource, /\sstyle\s*=/);
+  assert.doesNotMatch(htmlSource, /\sstyle\s*=/);
 });
 
 test('checkForPluginUpdate parses GitHub releases/latest redirect header cleanly', async (t) => {

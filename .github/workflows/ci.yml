@@ -8,6 +8,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: ${{ matrix.os }} / Node ${{ matrix.node-version }}
@@ -55,8 +58,97 @@ jobs:
           EOF
 
       - name: Run test suite
-        run: node --test sidecars/switcher/test/switcher.test.mjs sidecars/switcher/test/in-place-and-memory.test.mjs sidecars/switcher/test/mcp-and-hook.test.mjs sidecars/switcher/test/updater-and-resume.test.mjs
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'EOF'
+          import { readdirSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          import { join } from 'node:path';
+
+          const testDir = join('sidecars', 'switcher', 'test');
+          const discovered = readdirSync(testDir)
+            .filter((name) => name.endsWith('.test.mjs'))
+            .sort();
+          const required = [
+            'in-place-and-memory.test.mjs',
+            'keyring-relaunch-and-hardening.test.mjs',
+            'mcp-and-hook.test.mjs',
+            'switcher.test.mjs',
+            'updater-and-resume.test.mjs',
+          ];
+          for (const name of required) {
+            if (!discovered.includes(name)) {
+              throw new Error(`Missing required test file: ${name}`);
+            }
+          }
+          const files = discovered.map((name) => join(testDir, name));
+          console.log(`Running ${files.length} test files:\n${files.join('\n')}`);
+          const result = spawnSync(process.execPath, ['--test', ...files], { stdio: 'inherit' });
+          process.exit(result.status ?? 1);
+          EOF
 
       - name: Run test suite with --use-env-proxy (Node 24)
         if: matrix.node-version == '24'
-        run: node --use-env-proxy --test sidecars/switcher/test/switcher.test.mjs sidecars/switcher/test/in-place-and-memory.test.mjs sidecars/switcher/test/mcp-and-hook.test.mjs sidecars/switcher/test/updater-and-resume.test.mjs
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'EOF'
+          import { readdirSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          import { join } from 'node:path';
+
+          const testDir = join('sidecars', 'switcher', 'test');
+          const discovered = readdirSync(testDir)
+            .filter((name) => name.endsWith('.test.mjs'))
+            .sort();
+          const required = [
+            'in-place-and-memory.test.mjs',
+            'keyring-relaunch-and-hardening.test.mjs',
+            'mcp-and-hook.test.mjs',
+            'switcher.test.mjs',
+            'updater-and-resume.test.mjs',
+          ];
+          for (const name of required) {
+            if (!discovered.includes(name)) {
+              throw new Error(`Missing required test file: ${name}`);
+            }
+          }
+          const files = discovered.map((name) => join(testDir, name));
+          console.log(`Running ${files.length} test files:\n${files.join('\n')}`);
+          const result = spawnSync(process.execPath, ['--use-env-proxy', '--test', ...files], { stdio: 'inherit' });
+          process.exit(result.status ?? 1);
+          EOF
+
+      - name: Validate plugin manifests and version sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'EOF'
+          import { readFileSync } from 'node:fs';
+
+          const jsonFiles = [
+            'plugin.json',
+            'hooks.json',
+            'mcp_config.json',
+            'sidecars/switcher/sidecar.json',
+          ];
+          const parsed = {};
+          for (const file of jsonFiles) {
+            parsed[file] = JSON.parse(readFileSync(file, 'utf8'));
+            console.log(`Valid JSON: ${file}`);
+          }
+          const pluginVersion = parsed['plugin.json']?.version;
+          if (typeof pluginVersion !== 'string' || !pluginVersion.trim()) {
+            throw new Error('plugin.json is missing a valid version');
+          }
+          const mcpSource = readFileSync('scripts/mcp-server.mjs', 'utf8');
+          const match = /const\s+SERVER_VERSION\s*=\s*['"]([^'"]+)['"]/.exec(mcpSource);
+          if (!match) {
+            throw new Error('Could not find SERVER_VERSION in scripts/mcp-server.mjs');
+          }
+          if (match[1] !== pluginVersion) {
+            throw new Error(`Version mismatch: plugin.json=${pluginVersion} mcp-server.mjs=${match[1]}`);
+          }
+          console.log(`Version sync OK: ${pluginVersion}`);
+          EOF

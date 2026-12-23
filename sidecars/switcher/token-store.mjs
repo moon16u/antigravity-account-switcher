@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -6,11 +6,14 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import { detectRuntime, resolveWindowsDirs } from './platform.mjs';
 
 export const KEYRING_SERVICE = 'gemini';
@@ -416,6 +419,112 @@ public static class AntigravityCredentialDeleter {
 [AntigravityCredentialDeleter]::Clear()
 `;
 
+const WINDOWS_HELPERS = ['python', 'py', 'python3', 'pwsh', 'powershell.exe'];
+let preferredWindowsHelper = '';
+
+export function clearWindowsHelperCache() {
+  preferredWindowsHelper = '';
+}
+
+function isFullPath(path) {
+  return isAbsolute(path) && (process.platform !== 'win32' || /^[a-z]:[\\/]/i.test(path));
+}
+
+function windowsDirectoryId(dir) {
+  return resolve(dir).toLowerCase();
+}
+
+export function resolveWindowsHelperExecutable(name, env = process.env, {
+  system32 = resolveWindowsDirs(env, 'win32').system32, cwd = process.cwd(),
+} = {}) {
+  if (name === 'powershell.exe') {
+    if (!isFullPath(system32) && !/^[a-z]:[\\/]/i.test(system32)) return '';
+    return join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  }
+  if (!WINDOWS_HELPERS.includes(name)) return '';
+  const excluded = new Set([
+    windowsDirectoryId(process.cwd()), windowsDirectoryId(realpathSync('.')), windowsDirectoryId(cwd),
+  ]);
+  const extensions = (env.PATHEXT || '.EXE;.COM').split(';').map(ext => ext.trim().toLowerCase())
+    .filter(ext => ext === '.exe' || ext === '.com');
+  for (const entry of (env.PATH || env.Path || '').split(';')) {
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1');
+    if (!isFullPath(dir) || excluded.has(windowsDirectoryId(dir))) continue;
+    try {
+      if (excluded.has(windowsDirectoryId(realpathSync(dir)))) continue;
+    } catch {
+      continue;
+    }
+    for (const ext of extensions) {
+      const bin = join(dir, name + ext);
+      try {
+        if (assertNotSymlink(bin)) return bin;
+      } catch {
+        // Ignore inaccessible files, directories and links.
+      }
+    }
+  }
+  return '';
+}
+
+export function createWindowsHelperRunner(env, execFn = execFileSync) {
+  const real = execFn === execFileSync;
+  const { system32 } = resolveWindowsDirs(env, 'win32');
+  const current = windowsDirectoryId(realpathSync('.'));
+  const cwd = [system32, tmpdir(), dirname(process.cwd())].find(dir => {
+    try {
+      return isFullPath(dir) && lstatSync(dir).isDirectory() && windowsDirectoryId(realpathSync(dir)) !== current;
+    } catch {
+      return false;
+    }
+  });
+  const options = { cwd, env: { ...env, NoDefaultCurrentDirectoryInExePath: '1' } };
+
+  function run(python, powershell, parse, { input, psTimeout = 5000 } = {}) {
+    if (!cwd) return null;
+    // Remember the interpreter, but revalidate its path against the current environment.
+    const names = real && preferredWindowsHelper
+      ? [preferredWindowsHelper, ...WINDOWS_HELPERS.filter(name => name !== preferredWindowsHelper)]
+      : WINDOWS_HELPERS;
+    for (const name of names) {
+      const bin = real ? resolveWindowsHelperExecutable(name, env, { system32 }) : name;
+      if (real && !isFullPath(bin)) continue;
+      const backend = name === 'powershell.exe' ? 'powershell' : name === 'pwsh' ? 'pwsh' : 'python';
+      const args = backend === 'python'
+        ? (name === 'py' ? ['-3', '-c', python] : ['-c', python])
+        : ['-NoProfile', '-NonInteractive', '-Command', powershell];
+      try {
+        if (real && name === 'powershell.exe' && !assertNotSymlink(bin)) continue;
+        const output = execFn(bin, args, {
+          ...options, input, encoding: 'utf8', timeout: backend === 'python' ? 5000 : psTimeout,
+          stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], maxBuffer: 128 * 1024,
+        });
+        const result = parse(String(output || '').replace(/\r/g, ''), backend);
+        if (result != null) {
+          if (real) preferredWindowsHelper = name;
+          return result;
+        }
+      } catch {
+        // Do not log invocation errors, which may include secrets from the pipes.
+      }
+    }
+    return null;
+  }
+
+  const cmdkey = join(system32, 'cmdkey.exe');
+  function remove(target) {
+    if (!cwd || (real && !isFullPath(cmdkey))) return false;
+    try {
+      if (real && !assertNotSymlink(cmdkey)) return false;
+      execFn(cmdkey, ['/delete:' + target], { ...options, timeout: 5000, stdio: 'ignore', windowsHide: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return { run, remove };
+}
+
 export function readWindowsKeyringEntry(
   env = process.env,
   { execFn = execFileSync, includeUnified = true, unifiedFirst = false } = {}
@@ -427,112 +536,32 @@ export function readWindowsKeyringEntry(
       : [WIN_CRED_TARGET, WIN_CRED_TARGET_LEGACY, WIN_CRED_TARGET_UNIFIED, WIN_CRED_TARGET_UNIFIED_LEGACY];
   const pyScript = buildWindowsReadPython(targets);
   const psScript = buildWindowsReadPowerShell(targets);
-  const psArgs = ['-NoProfile', '-NonInteractive', '-Command', psScript];
-  const attempts = [
-    ['python', 'python', ['-c', pyScript]],
-    ['python', 'py', ['-3', '-c', pyScript]],
-    ['python', 'python3', ['-c', pyScript]],
-    ['pwsh', 'pwsh', psArgs],
-    ['powershell', 'powershell.exe', psArgs],
-  ];
-  for (const [backend, command, args] of attempts) {
-    try {
-      const output = String(
-        execFn(command, args, {
-          env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 128 * 1024,
-        }) || ''
-      ).replace(/\r/g, '');
-      if (/^CRED_NOT_FOUND$/m.test(output)) {
-        return { ok: true, found: false, raw: '', backend };
-      }
-      const match = /^CRED_B64:((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?)$/m.exec(output);
-      if (match) {
-        const raw = decodeWindowsCredentialBlob(Buffer.from(match[1], 'base64'));
-        return { ok: true, found: Boolean(raw), raw, backend };
-      }
-    } catch {
-      // exec errors can include credential data from the pipe. Never log them.
+  const runner = createWindowsHelperRunner(env, execFn);
+  return runner.run(pyScript, psScript, (output, backend) => {
+    if (/^CRED_NOT_FOUND$/m.test(output)) return { ok: true, found: false, raw: '', backend };
+    const match = /^CRED_B64:((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?)$/m.exec(output);
+    if (match) {
+      const raw = decodeWindowsCredentialBlob(Buffer.from(match[1], 'base64'));
+      return { ok: true, found: Boolean(raw), raw, backend };
     }
-  }
-  return { ok: false, found: false, raw: '', backend: 'none', blocked: true };
+  }) ?? { ok: false, found: false, raw: '', backend: 'none', blocked: true };
 }
 
 export function clearWindowsKeyringEntryDetailed(env = process.env, { execFn = execFileSync } = {}) {
-  const psArgs = ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_DELETE_POWERSHELL];
-  const attempts = [
-    ['python', 'python', ['-c', WINDOWS_DELETE_PYTHON]],
-    ['python', 'py', ['-3', '-c', WINDOWS_DELETE_PYTHON]],
-    ['python', 'python3', ['-c', WINDOWS_DELETE_PYTHON]],
-    ['pwsh', 'pwsh', psArgs],
-    ['powershell', 'powershell.exe', psArgs],
-  ];
-
-  let hadWinApiFailure = false;
-  let winApiDeleted = 0;
-  let winApiFailed = 0;
-  let winApiBackend = '';
-
-  for (const [backend, command, args] of attempts) {
-    try {
-      const output = String(
-        execFn(command, args, {
-          env,
-          encoding: 'utf8',
-          timeout: backend === 'python' ? 5000 : 10_000,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          maxBuffer: 128 * 1024,
-        }) || ''
-      ).replace(/\r/g, '');
-      const match = /^CRED_CLEAR_RESULT:deleted=(\d+):failed=(\d+)$/m.exec(output);
-      if (match) {
-        const deleted = Number(match[1]);
-        const failed = Number(match[2]);
-        if (failed === 0) {
-          return deleted > 0
-            ? { ok: true, cleared: true, state: 'cleared', deletedCount: deleted, backend }
-            : { ok: true, cleared: false, state: 'absent', deletedCount: 0, backend };
-        }
-        hadWinApiFailure = true;
-        winApiDeleted = deleted;
-        winApiFailed = failed;
-        winApiBackend = backend;
-        break;
-      }
-    } catch {
-      // Try next interpreter before falling back to cmdkey.exe
-    }
+  const runner = createWindowsHelperRunner(env, execFn);
+  const result = runner.run(WINDOWS_DELETE_PYTHON, WINDOWS_DELETE_POWERSHELL, (output, backend) => {
+    const match = /^CRED_CLEAR_RESULT:deleted=(\d+):failed=(\d+)$/m.exec(output);
+    if (match) return { deleted: Number(match[1]), failed: Number(match[2]), backend };
+  }, { psTimeout: 10_000 });
+  if (result?.failed === 0) {
+    const { deleted, backend } = result;
+    return { ok: true, cleared: deleted > 0, state: deleted ? 'cleared' : 'absent', deletedCount: deleted, backend };
   }
-
-  const dirs = resolveWindowsDirs(env, 'win32');
-  const sys32 = dirs.system32 || 'C:\\Windows\\System32';
-  const cmdkeyExe = join(sys32, 'cmdkey.exe');
-  if (execFn === execFileSync && !existsSync(cmdkeyExe)) {
-    return {
-      ok: false,
-      cleared: false,
-      state: 'failed',
-      deletedCount: winApiDeleted,
-      backend: winApiBackend || 'none',
-    };
-  }
-
-  let cmdkeyDeleted = 0;
-  for (const target of ALL_WIN_CRED_TARGETS) {
-    try {
-      execFn(cmdkeyExe, [`/delete:${target}`], {
-        stdio: 'ignore',
-        timeout: 5000,
-        windowsHide: true,
-      });
-      cmdkeyDeleted += 1;
-    } catch {
-      // Continue across all 4 targets
-    }
-  }
-
+  const winApiDeleted = result?.deleted || 0;
+  const cmdkeyDeleted = ALL_WIN_CRED_TARGETS.filter(runner.remove).length;
   const totalDeleted = winApiDeleted + cmdkeyDeleted;
-  if (hadWinApiFailure) {
-    if (cmdkeyDeleted >= winApiFailed && totalDeleted > 0) {
+  if (result) {
+    if (cmdkeyDeleted >= result.failed && totalDeleted > 0) {
       return { ok: true, cleared: true, state: 'cleared', deletedCount: totalDeleted, backend: 'cmdkey' };
     }
     return { ok: false, cleared: false, state: 'failed', deletedCount: totalDeleted, backend: 'cmdkey' };
@@ -576,30 +605,32 @@ function resolveKeyringUser(user) {
   return ALLOWED_KEYRING_USERS.has(user) ? user : KEYRING_USER;
 }
 
-function createOsKeyringBackend(runtime) {
-  if (runtime === 'darwin') {
-    const securityBin = '/usr/bin/security';
+const execFileAsync = promisify(execFile);
+
+function createOsKeyringBackend(runtime, env) {
+  const mac = runtime === 'darwin';
+  const bin = mac ? '/usr/bin/security' : 'secret-tool';
+  const readOptions = { env, encoding: 'utf8', timeout: 5000 };
+  const readArgs = user => mac
+    ? ['find-generic-password', '-s', KEYRING_SERVICE, '-a', resolveKeyringUser(user), '-w']
+    : ['lookup', 'service', KEYRING_SERVICE, 'username', resolveKeyringUser(user)];
+  const readers = {
+    supportsSlots: true,
+    read(user) {
+      return decodeMacKeychainSecret(execFileSync(bin, readArgs(user), {
+        ...readOptions, stdio: ['ignore', 'pipe', 'pipe'],
+      }));
+    },
+    async readAsync(user) {
+      const { stdout } = await execFileAsync(bin, readArgs(user), readOptions);
+      return decodeMacKeychainSecret(stdout);
+    },
+  };
+  if (mac) {
     return {
-      supportsSlots: true,
-      supportsUnifiedAccount: true,
-      read(user = KEYRING_USER) {
-        if (!existsSync(securityBin)) return '';
-        const account = resolveKeyringUser(user);
-        try {
-          const out = execFileSync(
-            securityBin,
-            ['find-generic-password', '-s', KEYRING_SERVICE, '-a', account, '-w'],
-            { encoding: 'utf8', timeout: 5000 }
-          );
-          return decodeMacKeychainSecret(out);
-        } catch (err) {
-          // status 44 = errSecItemNotFound
-          if (err && err.status === 44) return '';
-          throw err;
-        }
-      },
+      ...readers,
       write(secret, user = KEYRING_USER) {
-        if (!existsSync(securityBin)) {
+        if (!existsSync(bin)) {
           throw new Error('KEYRING_BACKEND_UNAVAILABLE');
         }
         if (/[\r\n\0]/.test(secret)) {
@@ -607,18 +638,17 @@ function createOsKeyringBackend(runtime) {
         }
         const account = resolveKeyringUser(user);
         const escaped = secret.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        execFileSync(securityBin, ['-i'], {
-          input: `add-generic-password -U -s ${KEYRING_SERVICE} -a ${account} -w "${escaped}"\n`,
+        execFileSync(bin, ['-i'], {
+          env, input: `add-generic-password -U -s ${KEYRING_SERVICE} -a ${account} -w "${escaped}"\n`,
           encoding: 'utf8',
           timeout: 5000,
         });
       },
       remove(user = KEYRING_USER) {
-        if (!existsSync(securityBin)) return false;
         const account = resolveKeyringUser(user);
         try {
-          execFileSync(securityBin, ['delete-generic-password', '-s', KEYRING_SERVICE, '-a', account], {
-            stdio: 'ignore',
+          execFileSync(bin, ['delete-generic-password', '-s', KEYRING_SERVICE, '-a', account], {
+            env, stdio: 'ignore',
             timeout: 5000,
           });
           return true;
@@ -632,37 +662,27 @@ function createOsKeyringBackend(runtime) {
 
   if (runtime === 'linux') {
     return {
-      supportsSlots: true,
-      supportsUnifiedAccount: true,
-      read(user = KEYRING_USER) {
-        const account = resolveKeyringUser(user);
-        try {
-          return decodeMacKeychainSecret(
-            execFileSync('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', account], {
-              encoding: 'utf8',
-              timeout: 5000,
-            })
-          );
-        } catch (err) {
-          if (err && (err.status === 1 || err.code === 'ENOENT')) return '';
-          throw err;
-        }
-      },
+      ...readers,
       write(secret, user = KEYRING_USER) {
         const account = resolveKeyringUser(user);
         execFileSync(
-          'secret-tool',
+          bin,
           ['store', `--label=${KEYRING_SERVICE}`, 'service', KEYRING_SERVICE, 'username', account],
-          { input: secret, encoding: 'utf8', timeout: 5000 }
+          { env, input: secret, encoding: 'utf8', timeout: 5000 }
         );
       },
       remove(user = KEYRING_USER) {
         const account = resolveKeyringUser(user);
-        execFileSync('secret-tool', ['clear', 'service', KEYRING_SERVICE, 'username', account], {
-          stdio: 'ignore',
-          timeout: 5000,
-        });
-        return true;
+        try {
+          execFileSync(bin, ['clear', 'service', KEYRING_SERVICE, 'username', account], {
+            env, stdio: ['ignore', 'ignore', 'pipe'], timeout: 5000,
+          });
+          return true;
+        } catch (err) {
+          // secret-tool exits 1 without diagnostics when no matching item exists.
+          if (err.status === 1 && !err.stderr?.length) return false;
+          throw err;
+        }
       },
     };
   }
@@ -691,23 +711,17 @@ function tryReadKeyringUser(backend, user, dualKeyring) {
 }
 
 function removeFromKeyringBackend(backend, dualKeyring) {
-  if (!backend) return false;
-  if (!dualKeyring) {
+  let cleared = false;
+  let failed = false;
+  for (const user of dualKeyring ? [KEYRING_USER_UNIFIED, KEYRING_USER] : [undefined]) {
     try {
-      return Boolean(backend.remove());
+      if (dualKeyring ? backend.remove(user) : backend.remove()) cleared = true;
     } catch {
-      return false;
+      // Still clear the other slot, but report even a partial failure.
+      failed = true;
     }
   }
-  let removedAny = false;
-  for (const user of [KEYRING_USER_UNIFIED, KEYRING_USER]) {
-    try {
-      if (backend.remove(user)) removedAny = true;
-    } catch {
-      // Continue clearing the other slot independently
-    }
-  }
-  return removedAny;
+  return { cleared, state: failed ? 'failed' : cleared ? 'cleared' : 'absent' };
 }
 
 function readRegularFileIfSmall(filePath) {
@@ -722,33 +736,24 @@ function readRegularFileIfSmall(filePath) {
   }
 }
 
-export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
-  const runtime = opts.runtime || detectRuntime(env);
-  const { unified, activePath, inactivePath } = resolveTokenSlotPaths(paths);
-  const activeUser = unified ? KEYRING_USER_UNIFIED : KEYRING_USER;
-  const inactiveUser = unified ? KEYRING_USER : KEYRING_USER_UNIFIED;
-  const useKeyring = shouldUseOsKeyring(paths, env, runtime);
-  const backend = opts.keyringBackend || (useKeyring ? createOsKeyringBackend(runtime) : null);
-  const dualKeyring = isDualSlotBackend(backend);
+const ACTIVE_TOKEN_TTL_MS = 5000;
+let activeTokenCache = null;
+let tokenGeneration = 0;
 
-  if (useKeyring && backend) {
-    const usersToTry = dualKeyring ? [activeUser, inactiveUser] : [activeUser];
-    for (const user of usersToTry) {
-      try {
-        const val = dualKeyring ? backend.read(user) : backend.read();
-        const raw = typeof val === 'string' ? val.trim() : '';
-        if (raw) {
-          if (Buffer.byteLength(raw, 'utf8') > MAX_CREDENTIAL_BYTES) {
-            return { present: true, raw: '', source: 'keyring', oversize: true };
-          }
-          return { present: true, raw, source: 'keyring' };
-        }
-      } catch {
-        // Keyring unavailable or errored -> try fallback slot or file storage
-      }
-    }
+export function clearActiveTokenCache() {
+  clearTimeout(activeTokenCache?.timer);
+  activeTokenCache = null;
+  tokenGeneration++;
+}
+
+function keyringToken(raw) {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_CREDENTIAL_BYTES) {
+    return { present: true, raw: '', source: 'keyring', oversize: true };
   }
+  return { present: true, raw, source: 'keyring' };
+}
 
+function readTokenFiles({ activePath, inactivePath }, blocked = false) {
   const fileCandidates = inactivePath && inactivePath !== activePath ? [activePath, inactivePath] : [activePath];
   for (const filePath of fileCandidates) {
     if (filePath && assertNotSymlink(filePath)) {
@@ -761,20 +766,73 @@ export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
     }
   }
 
-  if (opts.allowWindowsKeyringRead === true && shouldClearWindowsKeyring(paths, env, runtime)) {
-    const winRes =
-      typeof opts.winKeyringRead === 'function'
-        ? opts.winKeyringRead({ unifiedFirst: unified })
-        : readWindowsKeyringEntry(env, { unifiedFirst: unified });
-    if (winRes?.ok && winRes.raw) {
-      if (Buffer.byteLength(winRes.raw, 'utf8') > MAX_CREDENTIAL_BYTES) {
-        return { present: true, raw: '', source: 'keyring', oversize: true };
-      }
-      return { present: true, raw: winRes.raw, source: 'keyring' };
-    }
-    if (winRes?.blocked) return { present: false, raw: '', source: 'keyring', blocked: true };
-  }
+  if (blocked) return { present: false, raw: '', source: 'keyring', blocked: true };
   return { present: false, raw: '', source: 'none' };
+}
+
+function prepareTokenRead(paths, env, opts) {
+  const runtime = opts.runtime || detectRuntime(env);
+  const slots = resolveTokenSlotPaths(paths);
+  const windows = opts.allowWindowsKeyringRead === true && shouldClearWindowsKeyring(paths, env, runtime);
+  if (!windows && !shouldUseOsKeyring(paths, env, runtime)) return { result: readTokenFiles(slots) };
+
+  const cacheable = opts.bypassCache !== true && !opts.keyringBackend && !opts.winKeyringRead;
+  const key = JSON.stringify([runtime, slots.activePath, slots.unified, env.DBUS_SESSION_BUS_ADDRESS]);
+  const generation = tokenGeneration;
+  if (cacheable && activeTokenCache?.key === key && Date.now() < activeTokenCache.expiresAt) {
+    return { result: activeTokenCache.token ? { ...activeTokenCache.token } : readTokenFiles(slots) };
+  }
+  // Cache only the keyring lookup. File fallbacks can change independently at any time.
+  function finish(raw, blocked = false) {
+    const token = typeof raw === 'string' ? keyringToken(raw) : null;
+    if (cacheable && !blocked && generation === tokenGeneration) {
+      // Release the credential even if this process receives no further requests.
+      clearTimeout(activeTokenCache?.timer);
+      const timer = setTimeout(() => { activeTokenCache = null; }, ACTIVE_TOKEN_TTL_MS);
+      timer.unref();
+      activeTokenCache = { key, token, expiresAt: Date.now() + ACTIVE_TOKEN_TTL_MS, timer };
+    }
+    return token ? { ...token } : readTokenFiles(slots, blocked);
+  }
+
+  if (windows) {
+    const options = { unifiedFirst: slots.unified };
+    const res = typeof opts.winKeyringRead === 'function'
+      ? opts.winKeyringRead(options)
+      : readWindowsKeyringEntry(env, options);
+    const found = res?.ok && (res.found ?? Boolean(res.raw));
+    return { result: finish(found ? res.raw : undefined, res?.blocked) };
+  }
+  const backend = opts.keyringBackend || createOsKeyringBackend(runtime, env);
+  const users = slots.unified ? [KEYRING_USER_UNIFIED, KEYRING_USER] : [KEYRING_USER, KEYRING_USER_UNIFIED];
+  return { backend, users: isDualSlotBackend(backend) ? users : [undefined], finish };
+}
+
+export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
+  const { result, backend, users, finish } = prepareTokenRead(paths, env, opts);
+  if (result) return result;
+  for (const user of users) {
+    const raw = tryReadKeyringUser(backend, user, user !== undefined);
+    if (raw) return finish(raw);
+  }
+  return finish();
+}
+
+export async function readActiveTokenRawAsync(paths, env = process.env, opts = {}) {
+  const { result, backend, users, finish } = prepareTokenRead(paths, env, opts);
+  if (result) return result;
+  for (const user of users) {
+    let value;
+    try {
+      const read = backend.readAsync || backend.read;
+      value = await (user === undefined ? read.call(backend) : read.call(backend, user));
+    } catch {
+      // Try the other slot before falling back to file storage.
+      continue;
+    }
+    if (typeof value === 'string' && value.trim()) return finish(value.trim());
+  }
+  return finish();
 }
 
 function normalizeWinKeyringClearResult(rawRes) {
@@ -795,6 +853,7 @@ function normalizeWinKeyringClearResult(rawRes) {
 }
 
 export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}) {
+  clearActiveTokenCache();
   const runtime = opts.runtime || detectRuntime(env);
   const { legacyPath, unifiedPath } = resolveTokenSlotPaths(paths);
   const targetUnified = isUnifiedTokenPayload(rawJson);
@@ -826,7 +885,7 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
   }
 
   const useKeyring = shouldUseOsKeyring(paths, env, runtime);
-  const backend = opts.keyringBackend || (useKeyring ? createOsKeyringBackend(runtime) : null);
+  const backend = opts.keyringBackend || (useKeyring ? createOsKeyringBackend(runtime, env) : null);
   const dualKeyring = isDualSlotBackend(backend);
 
   if (useKeyring && backend) {
@@ -834,6 +893,7 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
     const effectiveSlot = useUnifiedKeyring ? 'unified' : 'legacy';
     const existingUnified = useUnifiedKeyring ? tryReadKeyringUser(backend, KEYRING_USER_UNIFIED, true) : '';
     try {
+      let keyringState = 'na';
       if (dualKeyring) {
         const normalizedPayload = useUnifiedKeyring ? mergeUnifiedPayload(existingUnified, rawJson) : rawJson;
         const secretToWrite =
@@ -842,7 +902,7 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
         try {
           backend.remove(inactiveUser);
         } catch {
-          // Best-effort clear inactive slot keyring entry
+          keyringState = 'failed';
         }
       } else {
         backend.write(rawJson);
@@ -852,9 +912,9 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
         bestEffortUnlink(unifiedPath);
       }
       syncUnifiedSessionMarkers(paths, useUnifiedKeyring, { useKeyringMarker: true });
-      return { target: 'keyring', keyringCleared: false, keyringState: 'na', slot: effectiveSlot };
+      return { target: 'keyring', keyringCleared: false, keyringState, slot: effectiveSlot };
     } catch {
-      const keyringCleared = removeFromKeyringBackend(backend, dualKeyring);
+      const removeRes = removeFromKeyringBackend(backend, dualKeyring);
       const fallbackPath = targetUnified ? unifiedPath || legacyPath : legacyPath;
       const fallbackInactive = targetUnified ? legacyPath : unifiedPath;
       const payloadToWrite = targetUnified
@@ -865,7 +925,7 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
         bestEffortUnlink(fallbackInactive);
       }
       syncUnifiedSessionMarkers(paths, targetUnified, { useKeyringMarker: false });
-      return { target: 'file', keyringCleared, keyringState: keyringCleared ? 'cleared' : 'na', slot };
+      return { target: 'file', keyringCleared: removeRes.cleared, keyringState: removeRes.state, slot };
     }
   }
 
@@ -881,6 +941,7 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
 }
 
 export function removeActiveTokenRaw(paths, env = process.env, opts = {}) {
+  clearActiveTokenCache();
   const runtime = opts.runtime || detectRuntime(env);
   const { legacyPath, unifiedPath } = resolveTokenSlotPaths(paths);
   let keyringRemoved = false;
@@ -895,10 +956,12 @@ export function removeActiveTokenRaw(paths, env = process.env, opts = {}) {
     keyringState = clearRes.state || 'na';
   } else {
     const useKeyring = shouldUseOsKeyring(paths, env, runtime);
-    const backend = opts.keyringBackend || (useKeyring ? createOsKeyringBackend(runtime) : null);
+    const backend = opts.keyringBackend || (useKeyring ? createOsKeyringBackend(runtime, env) : null);
     const dualKeyring = isDualSlotBackend(backend);
     if (useKeyring && backend) {
-      keyringRemoved = removeFromKeyringBackend(backend, dualKeyring);
+      const removeRes = removeFromKeyringBackend(backend, dualKeyring);
+      keyringRemoved = removeRes.cleared;
+      keyringState = removeRes.state;
     }
   }
 

@@ -13,6 +13,7 @@ import {
   ensureSecureDir,
   MAX_CREDENTIAL_BYTES,
   readActiveTokenRaw,
+  readActiveTokenRawAsync,
   safeChmod,
 } from './token-store.mjs';
 
@@ -499,7 +500,14 @@ export function parseAndValidateTokenRaw(rawText, { fallbackEmail = '' } = {}) {
 }
 
 export function readActiveToken(paths, env = process.env, opts = {}) {
-  const storeRes = readActiveTokenRaw(paths, env, opts);
+  return parseActiveToken(readActiveTokenRaw(paths, env, opts));
+}
+
+export async function readActiveTokenAsync(paths, env = process.env, opts = {}) {
+  return parseActiveToken(await readActiveTokenRawAsync(paths, env, opts));
+}
+
+function parseActiveToken(storeRes) {
   if (!storeRes.present) {
     return {
       present: false,
@@ -609,8 +617,9 @@ export function saveVault(paths, vault, env = process.env, keyStoreOpts = {}) {
   atomicWriteFile(paths.vaultPath, JSON.stringify(envelope, null, 2) + '\n', 0o600);
 }
 
-export function listPublicAccounts(paths, activeEmail, { revealEmails = false, activeTierName = '', env = process.env } = {}) {
-  const vault = loadVault(paths, env);
+export function listPublicAccounts(paths, activeEmail, {
+  revealEmails = false, activeTierName = '', env = process.env, vault = loadVault(paths, env),
+} = {}) {
   const normActive = normalizeEmail(activeEmail);
   const normActiveTier = normalizeTierName(activeTierName);
   const mapped = vault.accounts.map((acc) => {
@@ -672,13 +681,13 @@ function upsertAccountInVault(
   return created;
 }
 
-export function syncActiveAccountTier(paths, { email, tierName, env = process.env } = {}) {
+export function syncActiveAccountTier(paths, { email, tierName, env = process.env, vault } = {}) {
   const normEmail = normalizeEmail(email);
   const normTier = normalizeTierName(tierName);
   if (!normEmail || !normTier || !assertNotSymlink(paths.vaultPath)) {
     return false;
   }
-  const vault = loadVault(paths, env);
+  vault ??= loadVault(paths, env);
   const existing = vault.accounts.find((a) => a.email === normEmail);
   if (!existing || existing.tierName === normTier) {
     return false;

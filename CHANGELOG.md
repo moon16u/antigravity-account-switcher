@@ -6,6 +6,37 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.5] - 2026-12-24
+
+### Security
+
+- **Hardened Windows keyring helper execution against CWD executable hijacking & cached interpreter discovery** (`sidecars/switcher/token-store.mjs`, `key-store.mjs`):
+  - Pins `powershell.exe` to `<SystemRoot>\System32\WindowsPowerShell\v1.0\powershell.exe` and resolves `python` / `py` / `python3` / `pwsh` strictly from absolute non-CWD `PATH` directories (rejecting empty entries, `.`, relative paths, the current working directory, and symlinks).
+  - Runs all Windows credential helper subprocesses with a safe working directory (`System32` / `tmpdir`) and `NoDefaultCurrentDirectoryInExePath=1`, and caches the working interpreter in memory to avoid re-probing across switches.
+- **Hardened archive extraction, onboarding file permissions, and CI workflow scope** (`sidecars/switcher/updater.mjs`, `platform.mjs`, `.github/workflows/ci.yml`):
+  - Filters `.git` and `.github` archive entries case-insensitively (blocking `.GIT` / `.GITHUB` on case-insensitive filesystems).
+  - Writes `app_storage.json` temp files with `0600` mode in `syncOnboardingLastLoginUsername` instead of inheriting default umask.
+  - Added least-privilege `permissions: contents: read` to `.github/workflows/ci.yml`.
+
+### Fixed
+
+- **Windows save & pre-switch backup now read Credential Manager before stale fallback files** (`sidecars/switcher/token-store.mjs`):
+  - When saving or backing up an active session on Windows (`allowWindowsKeyringRead: true`), `readActiveTokenRaw` now queries Windows Credential Manager first and only falls back to disk files when Credential Manager has no entry (or is blocked), preventing an earlier switch's leftover fallback file from overwriting a fresh native sign-in.
+- **Preserved Windows `APPDATA` / `LOCALAPPDATA` context in WSL2 detached switch workers** (`sidecars/switcher/switcher-worker.mjs`, `platform.mjs`):
+  - Propagates restored job paths into `ANTIGRAVITY_WIN_APPDATA` / `ANTIGRAVITY_WIN_LOCALAPPDATA` and falls back to `APPDATA` / `LOCALAPPDATA` in `resolveWindowsDirs(..., 'wsl')`, keeping `credential-user-scope` cleanup, onboarding sync, and desktop relaunch reliable even when `PATH` lacks Windows AppData entries.
+- **Non-blocking OS keyring reads with short-TTL caching & honest cleanup failure reporting** (`sidecars/switcher/token-store.mjs`, `vault.mjs`, `main.mjs`, `scripts/mcp-server.mjs`):
+  - Added `readActiveTokenRawAsync` (`execFile`) and a `5s` in-memory keyring lookup cache (automatically invalidated on write/remove) for Sidecar HTTP and MCP paths so a slow or locked macOS/Linux keyring never freezes the event loop.
+  - Updated `removeFromKeyringBackend` to distinguish `cleared`, `absent`, and `failed` on macOS/Linux instead of masking removal errors as `na`.
+- **Antigravity `2.42.0+` Hub discovery, performance, and UI/a11y polish** (`sidecars/switcher/quota-guard.mjs`, `quota-snapshots.mjs`, `main.mjs`, `updater.mjs`, `scripts/mcp-server.mjs`, `public/`):
+  - Filtered non-`hub` `subclientType` entries in `readDaemonHubCandidates` for Antigravity `2.42.0+` `daemon/hub_*.json` compatibility.
+  - Eliminated redundant disk rewrites on cached quota hits, per-account vault/snapshot re-reads in MCP `get_quota`, duplicate `GetUserStatus`/vault work in `/api/settings/update`, inactive-account usage hover cooldown bypasses, and blocking `git`/`gunzip` calls during plugin updates.
+  - Added zero-visual-regression accessibility fixes: Windows Forced Colors toggle switch styling, `aria-expanded` synchronization on usage triggers, keyboard-scrollable logs region, and `<dialog>` opener focus restoration.
+
+### Tests & CI
+
+- Updated `.github/workflows/ci.yml` to discover and run every `sidecars/switcher/test/*.test.mjs` file (including `keyring-relaunch-and-hardening.test.mjs`) on both standard and `--use-env-proxy` runs, and added manifest JSON + `plugin.json ↔ scripts/mcp-server.mjs` version sync checks.
+- Expanded isolated test coverage to **165 tests** (all passing on both standard and `--use-env-proxy` runs).
+
 ## [0.8.4] - 2026-12-18
 
 ### Fixed

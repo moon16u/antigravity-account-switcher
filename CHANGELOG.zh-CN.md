@@ -6,6 +6,37 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.5] - 2026-12-24
+
+### 安全加固
+
+- **加固 Windows Keyring 辅助脚本防 CWD 劫持并缓存解释器探测**（`sidecars/switcher/token-store.mjs`、`key-store.mjs`）：
+  - 将 `powershell.exe` 固定为 `<SystemRoot>\System32\WindowsPowerShell\v1.0\powershell.exe`，`python` / `py` / `python3` / `pwsh` 仅从安全的绝对 `PATH` 目录解析（严格跳过空项、`.`、相对路径、当前工作目录与符号链接）。
+  - 所有 Windows 凭据辅助子进程统一传安全工作目录（`System32` / `tmpdir`）并注入 `NoDefaultCurrentDirectoryInExePath=1`，同时在内存中缓存已命中的解释器，避免切号时反复试探多个解释器。
+- **收紧更新包过滤、Onboarding 文件权限与 CI 权限范围**（`sidecars/switcher/updater.mjs`、`platform.mjs`、`.github/workflows/ci.yml`）：
+  - `parseTarArchive` 过滤 `.git` 与 `.github` 时改为大小写不敏感，防止大小写不敏感文件系统漏放 `.GIT` / `.GITHUB`。
+  - `syncOnboardingLastLoginUsername` 写入临时文件时锁定 `0600` 权限，避免沿用默认 umask 放宽权限。
+  - 为 `.github/workflows/ci.yml` 显式声明最小权限 `permissions: contents: read`。
+
+### 修复
+
+- **Windows 保存与切前备份改为优先读取凭据管理器，再兜底磁盘文件**（`sidecars/switcher/token-store.mjs`）：
+  - 修复 Windows 下曾用插件切过号（磁盘残留兜底文件）后，又在 Antigravity 原生界面登录新账号时，`readActiveTokenRaw` 误先读旧兜底文件导致重复保存旧号或切号时丢失原生新会话的问题；日常轮询仍维持纯文件零弹窗。
+- **修复 WSL2 独立切换进程丢失 Windows `APPDATA` / `LOCALAPPDATA` 上下文**（`sidecars/switcher/switcher-worker.mjs`、`platform.mjs`）：
+  - 独立 worker 恢复任务上下文时同步写入 `ANTIGRAVITY_WIN_APPDATA` / `ANTIGRAVITY_WIN_LOCALAPPDATA`，并在 `resolveWindowsDirs(..., 'wsl')` 中兜底识别 `APPDATA` / `LOCALAPPDATA`，确保 `PATH` 缺失 Windows AppData 项时仍能正常完成 `credential-user-scope` 清理、条款同步与桌面重拉。
+- **macOS / Linux 钥匙串读取异步化（含短缓存）与清理失败如实上报**（`sidecars/switcher/token-store.mjs`、`vault.mjs`、`main.mjs`、`scripts/mcp-server.mjs`）：
+  - 新增基于 `execFile` 的异步读取 `readActiveTokenRawAsync` 与 `5 秒` 内存缓存（写/删凭据自动失效），接入 Sidecar HTTP 与 MCP 主路径，避免系统钥匙串缓慢或锁定时阻塞事件循环。
+  - `removeFromKeyringBackend` 改为准确区分 `cleared` / `absent` / `failed`，不再把 macOS / Linux 清理失败静默掩盖为 `na`。
+- **Antigravity `2.42.0+` Hub 发现兼容、性能去重与轻量无障碍补强**（`sidecars/switcher/quota-guard.mjs`、`quota-snapshots.mjs`、`main.mjs`、`updater.mjs`、`scripts/mcp-server.mjs`、`public/`）：
+  - `readDaemonHubCandidates` 过滤非 `hub` 的 `subclientType` 条目，适配 Antigravity `2.42.0+` 的 `daemon/hub_*.json` 字段。
+  - 消除 30 秒配额缓存命中时的无效磁盘重写、MCP `get_quota` 的重复 vault 解密与快照重读、`/api/settings/update` 的重复 RPC 与解密、未激活账号悬停绕过冷却限制，以及插件更新时同步 `git` / `gunzip` 造成的事件循环阻塞。
+  - 补齐零视觉改动的实用无障碍细节：Windows 高对比度（`forced-colors`）下的开关可见性、用量触发器 `aria-expanded` 同步、日志区键盘聚焦滚动及确认弹窗关闭后还原焦点。
+
+### 测试与 CI
+
+- 修复 `.github/workflows/ci.yml` 自动发现并运行全部 `sidecars/switcher/test/*.test.mjs`（补回此前漏跑的 `keyring-relaunch-and-hardening.test.mjs`），并在 CI 中增加 manifest JSON 校验与 `plugin.json ↔ scripts/mcp-server.mjs` 版本一致性检查。
+- 全隔离回归测试扩充至 **165 项**（常规与 `--use-env-proxy` 双模式均全绿）。
+
 ## [0.8.4] - 2026-12-18
 
 ### 修复

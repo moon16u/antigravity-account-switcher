@@ -222,8 +222,12 @@ export function createQuotaService({
 
     // A switch or removal can invalidate this request while the RPC is in flight.
     if (!summary || cache !== activeCache) return null;
-    if (typeof accountId === 'string' && UUID_RE.test(accountId)) {
+    // Each fresh RPC produces a new summary, even for refreshes in the same millisecond.
+    if (typeof accountId === 'string' && UUID_RE.test(accountId) &&
+        (cache.persistedSummary !== summary || cache.persistedTier !== tierName)) {
       upsertQuotaSnapshot(paths, { accountId, tierName, summary, syncSource, capturedAt: summary.fetchedAt });
+      cache.persistedSummary = summary;
+      cache.persistedTier = tierName;
     }
     return { usage: summary, tierName, source: 'live', capturedAt: summary.fetchedAt };
   }
@@ -238,10 +242,11 @@ export function createQuotaService({
 
   async function getAccountUsage({
     id, activeAccountId = '', activeEmail = '', lsConnected = false, tierName = '', forceRefresh = false, syncSource = 'ui',
+    account, snapshots,
   } = {}) {
     if (typeof id !== 'string' || !UUID_RE.test(id)) throw new Error('INVALID_ACCOUNT_ID');
-    const acc = loadVault(paths, env).accounts.find((entry) => entry.id === id);
-    if (!acc) throw new Error('ACCOUNT_NOT_FOUND');
+    const acc = account ?? loadVault(paths, env).accounts.find((entry) => entry.id === id);
+    if (acc?.id !== id) throw new Error('ACCOUNT_NOT_FOUND');
     const isActive = Boolean(
       (activeAccountId && id === activeAccountId) || (activeEmail && acc.email === normalizeEmail(activeEmail))
     );
@@ -256,7 +261,7 @@ export function createQuotaService({
         };
       }
     }
-    const projected = projectQuotaSummary(loadQuotaSnapshots(paths).accounts[id], { nowMs: nowFn() });
+    const projected = projectQuotaSummary((snapshots ?? loadQuotaSnapshots(paths)).accounts[id], { nowMs: nowFn() });
     return {
       id, usage: projected.usage, tierName: acc.tierName || projected.tierName || '',
       source: projected.source, capturedAt: projected.capturedAt, isStale: projected.isStale,

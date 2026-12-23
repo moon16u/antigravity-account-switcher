@@ -374,6 +374,8 @@
   let guardSaveQueue = Promise.resolve();
   let confirmMemoryRefresh = null;
   let switchStateTimer = null;
+  let dialogOpener = null;
+  let suppressDialogCloseRestore = false;
 
   function el(id) {
     return document.getElementById(id);
@@ -946,6 +948,7 @@
     }
 
     el('logs-summary').textContent = t('logsSummary');
+    el('logs-view').setAttribute('aria-label', t('logsSummary'));
     el('footer-note').textContent = state.data?.vaultKeySource === 'keyring' ? t('footerNoteKeyring') : t('footerNote');
   }
 
@@ -998,11 +1001,34 @@
     return dialog.open || dialog.hasAttribute('open');
   }
 
+  function captureDialogOpener(dialog) {
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement || active === dialog) return;
+    if (typeof active.focus !== 'function' || !active.isConnected || dialog.contains(active)) return;
+    dialogOpener = active;
+  }
+
+  function restoreDialogFocus() {
+    const opener = dialogOpener;
+    dialogOpener = null;
+    if (opener && opener.isConnected && typeof opener.focus === 'function') {
+      opener.focus({ preventScroll: true });
+      return true;
+    }
+    return false;
+  }
+
   function cancelConfirmation() {
     if (!state.confirm || state.busy) return;
     const { type, id } = state.confirm;
     state.confirm = null;
-    render();
+    suppressDialogCloseRestore = true;
+    try {
+      render();
+    } finally {
+      suppressDialogCloseRestore = false;
+    }
+    if (restoreDialogFocus()) return;
     const triggerId = type === 'new-login' ? 'add-account-btn'
       : type === 'smart-switch' ? 'smart-switch-btn'
         : `confirm-${type}-${id}`;
@@ -1104,6 +1130,7 @@
 
     dialog.setAttribute('aria-describedby', 'confirm-dialog-message');
     if (!isOpen) {
+      captureDialogOpener(dialog);
       if (typeof dialog.showModal === 'function') dialog.showModal();
       else {
         dialog.setAttribute('open', '');
@@ -1230,6 +1257,7 @@
     button.setAttribute('interestfor', popover.id);
     button.setAttribute('popovertarget', popover.id);
     button.setAttribute('aria-controls', popover.id);
+    button.setAttribute('aria-expanded', 'false');
 
     const buttonMain = document.createElement('span');
     buttonMain.className = 'usage-toggle-main';
@@ -1673,6 +1701,10 @@
   }
 
   function render() {
+    const dialog = el('confirm-dialog');
+    if (state.confirm && dialog && !isConfirmDialogOpen(dialog)) {
+      captureDialogOpener(dialog);
+    }
     applyStaticText();
     renderHeaderAndUnsavedBanner(state.data);
     renderAccountsSection(state.data);
@@ -1825,7 +1857,11 @@
 
   function handleUsagePopoverToggle(event) {
     const popover = event.target;
-    if (event.newState !== 'open' || !popover?.classList?.contains('usage-popover')) return;
+    if (!popover?.classList?.contains('usage-popover')) return;
+    const trigger = popover.parentElement?.querySelector('.usage-toggle-btn') ||
+      (popover.id ? document.querySelector(`.usage-toggle-btn[aria-controls="${popover.id}"]`) : null);
+    if (trigger) trigger.setAttribute('aria-expanded', event.newState === 'open' ? 'true' : 'false');
+    if (event.newState !== 'open') return;
     const accId = popover.dataset.accountId;
     const account = state.data?.accounts?.find((acc) => acc.id === accId);
     if (!account) return;
@@ -1833,7 +1869,7 @@
     const isInitialExpand = !current || current.status === 'idle';
     const elapsed = Date.now() - (state.usageLastFetchAt[accId] || 0);
     if (current?.status !== 'loading' &&
-        (!account.isActive || isInitialExpand || current.status === 'error' || elapsed > USAGE_EXPAND_REFRESH_MS)) {
+        (isInitialExpand || current.status === 'error' || elapsed > USAGE_EXPAND_REFRESH_MS)) {
       void loadAccountUsage(accId, { forceRefresh: !isInitialExpand });
     } else {
       updateUsagePopover(accId);
@@ -2074,7 +2110,9 @@
     document.addEventListener('toggle', handleUsagePopoverToggle, { capture: true });
     const dialog = el('confirm-dialog');
     dialog.addEventListener('close', () => {
-      if (!isConfirmDialogOpen(dialog)) cancelConfirmation();
+      if (isConfirmDialogOpen(dialog) || suppressDialogCloseRestore) return;
+      if (state.confirm && !state.busy) cancelConfirmation();
+      else restoreDialogFocus();
     });
     dialog.addEventListener('cancel', (event) => {
       if (state.busy) event.preventDefault();

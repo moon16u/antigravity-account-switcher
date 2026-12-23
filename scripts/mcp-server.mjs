@@ -14,7 +14,7 @@ import {
   pickBestBackupAccount,
   readQuotaAlertSnapshot,
 } from '../sidecars/switcher/quota-guard.mjs';
-import { createQuotaService } from '../sidecars/switcher/quota-snapshots.mjs';
+import { createQuotaService, loadQuotaSnapshots } from '../sidecars/switcher/quota-snapshots.mjs';
 import {
   acquireSwitchLock,
   appendSwitchLog,
@@ -23,7 +23,7 @@ import {
   maskEmail,
   normalizeEmail,
   prepareSwitchJob,
-  readActiveToken,
+  readActiveTokenAsync,
   readLastSwitchResult,
   releaseSwitchLock,
   resolvePaths,
@@ -35,7 +35,7 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = join(__dirname, '..', 'sidecars', 'switcher', 'switcher-worker.mjs');
 const MAX_RPC_BUFFER_BYTES = 2 * 1024 * 1024;
-const SERVER_VERSION = '0.8.4';
+const SERVER_VERSION = '0.8.5';
 const FIXED_RESUME_MESSAGE = '账号已切换完成，请继续刚才未完成的任务。';
 
 export const MCP_TOOLS = Object.freeze([
@@ -176,7 +176,7 @@ export function createMcpHandlers(options = {}) {
       : { ...env };
     const lsEmail = normalizeEmail(liveHub?.userStatus?.email || '');
     const lsTierName = typeof liveHub?.userStatus?.userTier?.name === 'string' ? liveHub.userStatus.userTier.name : '';
-    const active = readActiveToken(paths, lsEnv);
+    const active = await readActiveTokenAsync(paths, lsEnv);
     const effectiveActiveEmail = normalizeEmail((lsConnected ? lsEmail : '') || active.email);
     const accounts = listPublicAccounts(paths, effectiveActiveEmail, {
       revealEmails: false,
@@ -283,11 +283,14 @@ export function createMcpHandlers(options = {}) {
 
       const usageById = new Map();
       const results = [];
+      const snapshots = loadQuotaSnapshots(paths);
       for (const acc of targets) {
         try {
           const res =
             (await ctx.quotaService.getAccountUsage({
               id: acc.id,
+              account: acc,
+              snapshots,
               activeAccountId: ctx.activeAccount?.id || '',
               activeEmail: ctx.effectiveActiveEmail,
               lsConnected: ctx.lsConnected,
