@@ -362,6 +362,8 @@ function readDaemonHubCandidates(env, appDataDir) {
       const st = lstatSync(fullPath);
       if (!st.isFile() || st.size > MAX_HUB_JSON_BYTES) continue;
       const data = readSafeJsonFile(fullPath, MAX_HUB_JSON_BYTES);
+      const subclientType = typeof data?.subclientType === 'string' ? data.subclientType.trim().toLowerCase() : '';
+      if (subclientType && subclientType !== 'hub') continue;
       const pid = Number(data?.pid);
       if (!Number.isSafeInteger(pid) || pid <= 0) continue;
       const httpPort = Number(data.httpPort);

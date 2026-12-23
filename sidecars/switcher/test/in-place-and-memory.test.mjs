@@ -126,6 +126,35 @@ test('discoverLiveHub requires a unique live PID matching the direct endpoint an
   assert.equal((await probe('127.0.0.1:40401', 'daemon-csrf')).pid, 0);
 });
 
+test('discoverLiveHub filters out non-hub subclientType entries while accepting hub and legacy files', async (t) => {
+  const { env, paths } = sandbox(t);
+  writeDaemonHub(paths, 801, { httpPort: 40801, httpsPort: 0, csrfToken: 'legacy-csrf', lsVersion: '2.41.3' });
+  writeDaemonHub(paths, 802, { httpPort: 40802, httpsPort: 0, csrfToken: 'hub-csrf', lsVersion: '2.43.0', subclientType: 'hub' });
+  writeDaemonHub(paths, 803, { httpPort: 40803, httpsPort: 0, csrfToken: 'cli-csrf', lsVersion: '2.43.0', subclientType: 'cli' });
+  const livePids = new Set([801, 802, 803]);
+  const probed = [];
+  const res = await discoverLiveHub(env, {
+    appDataDir: paths.appDataDir,
+    excludePids: [801],
+    rpcFn: async (rpcEnv) => {
+      probed.push(rpcEnv.ANTIGRAVITY_LS_ADDRESS);
+      return { userStatus: { email: 'hub@example.com' } };
+    },
+    isPidAliveFn: (pid) => livePids.has(pid),
+  });
+  assert.equal(res?.pid, 802);
+  assert.equal(res?.lsAddress, 'http://127.0.0.1:40802');
+  assert.equal(probed.includes('http://127.0.0.1:40803'), false);
+
+  const legacyOnly = await discoverLiveHub(env, {
+    appDataDir: paths.appDataDir,
+    excludePids: [802],
+    rpcFn: async () => ({ userStatus: { email: 'legacy@example.com' } }),
+    isPidAliveFn: (pid) => livePids.has(pid),
+  });
+  assert.equal(legacyOnly?.pid, 801);
+});
+
 test('runWorker excludes pre-existing Hubs and resumes only on the verified successor account', async (t) => {
   const { env, paths } = sandbox(t);
   writeActiveTokenRaw(paths, token('old@example.com'), env);
