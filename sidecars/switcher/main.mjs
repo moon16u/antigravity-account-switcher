@@ -91,6 +91,7 @@ const ERROR_MESSAGES = Object.freeze({
   UPDATE_GIT_STATUS_FAILED: '检查本地 Git 仓库状态失败，请确认 Git 可用后重试。',
   UPDATE_GIT_FETCH_FAILED: '拉取远程 Git Release 标签失败，请检查网络或代理设置后重试。',
   UPDATE_GIT_CHECKOUT_FAILED: '切换到目标 Git Release 标签失败，请手动更新。',
+  INVALID_RELAUNCH_ARGS: '附加启动参数格式无效：需以 - 开头、不能包含 // 开头参数、引号完整、不含换行或控制字符，且不超过 32 项 / 512 字符。',
 });
 
 async function loadSidecarSdk() {
@@ -815,7 +816,8 @@ export async function createApp(options = {}) {
         });
       } catch (err) {
         const mapped = mapError(err);
-        return jsonResponse({ error: mapped.error }, mapped.status);
+        const safeCode = typeof err?.message === 'string' && Object.hasOwn(ERROR_MESSAGES, err.message) ? err.message : undefined;
+        return jsonResponse(safeCode ? { error: mapped.error, code: safeCode } : { error: mapped.error }, mapped.status);
       }
     },
     'POST'

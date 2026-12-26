@@ -1322,6 +1322,47 @@ summary:focus-visible {
   opacity: 0.48;
 }
 
+.guard-row-expandable {
+  row-gap: 8px;
+}
+
+.guard-relaunch-args-controls {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.guard-relaunch-args-controls .btn {
+  flex: none;
+}
+
+input[type="text"].guard-text-input {
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
+  height: 30px;
+  padding: 4px 10px;
+  background: var(--sw-card);
+  font-family: var(--sw-mono);
+  font-size: var(--sw-text-meta);
+  line-height: 1.3;
+}
+
+input[type="text"].guard-text-input::placeholder {
+  font-family: var(--sw-font);
+}
+
+input[type="text"].guard-text-input:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+input[type="text"].guard-text-input:disabled:hover {
+  border-color: var(--sw-border);
+}
+
 .guard-switch {
   position: relative;
   flex: none;
@@ -1662,7 +1703,8 @@ summary:focus-visible {
   .tool-item::details-content,
   .tool-summary::after,
   .usage-toggle-btn,
-  .btn {
+  .btn,
+  input[type="text"] {
     transition: none;
   }
 

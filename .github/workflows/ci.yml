@@ -74,6 +74,7 @@ jobs:
             'in-place-and-memory.test.mjs',
             'keyring-relaunch-and-hardening.test.mjs',
             'mcp-and-hook.test.mjs',
+            'relaunch-args.test.mjs',
             'switcher.test.mjs',
             'updater-and-resume.test.mjs',
           ];
@@ -106,6 +107,7 @@ jobs:
             'in-place-and-memory.test.mjs',
             'keyring-relaunch-and-hardening.test.mjs',
             'mcp-and-hook.test.mjs',
+            'relaunch-args.test.mjs',
             'switcher.test.mjs',
             'updater-and-resume.test.mjs',
           ];

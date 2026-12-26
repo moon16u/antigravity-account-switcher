@@ -51,11 +51,11 @@
   - **切号前活跃任务护栏**：自动检测运行中的对话、后台任务、活跃终端与用户子进程，有任务运行时暂停并给出「重新检查并切换」「取消」与记入审计日志（`FORCE_SWITCH_REQUESTED`）的「仍要强制切换」。
 - **事件驱动低额度提醒、MCP 工具与「Agent 自主切号」硬权限门禁**：
   - **随对话周期触发**：`PostInvocation` Hook（`hooks.json` → `scripts/quota-hook.mjs`）写入节流触发文件，Sidecar 通过 `fs.watch` 监听并异步更新本地 `quota-alert.json`（面板查看实时用量时也会零额外 RPC 同步刷新），空闲挂机严格零请求。`PreInvocation` Hook 毫秒级读取本地快照分级去重注入提醒（**`soft`** 软性收尾提醒 → **`hard`** 硬下限提醒）。
-  - **内置零依赖 stdio MCP 服务（`0.8.5`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
+  - **内置零依赖 stdio MCP 服务（`0.8.6`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
   - **「Agent 自主切号」硬权限开关（默认关闭）**：
     - **关闭时**：Agent 仅具备**只读权限**（查询状态、额度与提醒）；MCP 服务层对 `switch_account` 执行 fail-closed 硬拒绝并返回 `AGENT_SWITCH_DISABLED`，「**动态阈值区间**」与「**切号后自动续跑**」同步置灰，手动提醒严格按所选「**低额度提醒阈值**」触发。
     - **开启时**：授权 Agent 在低额度硬下限或用户指令下自主切号（仍受活跃任务护栏约束），并可独立开启会话动态浮动阈值（`dynamicThresholdEnabled`）与「**切号后自动续跑**」（新后端就绪后自动唤醒当前会话，若检测到 Antigravity 原生重启续跑已接管则跳过补发，避免双触发）。
-  - **宿主风格原生界面、「高级设置」与纯手动版本更新**：对齐 Antigravity 桌面端设计语言（扁平细分割线账号列表与行内 Gemini 余量摘要、白底细边框药丸按钮、平滑滑动开关、离线内置 **Google Sans** 字体、原生悬浮「查看用量」卡片、零位移原生 `<dialog>` 确认窗与原生 Popover `ⓘ` 说明气泡），配备独立 `25 次/分` 设置冷却保护、「**低额度提醒阈值**」（`10%–50%`）、可选「**跳过重复条款弹窗**」（`skipOnboardingPrompt`，默认关闭），以及底部纯手动「**版本更新**」行（默认零后台联网，同时兼容 `.git` 快进与纯 Node 校验的 `.tar.gz` 原子覆盖，更新后提供不改凭证的受保护重启入口）。
+  - **宿主风格原生界面、「高级设置」与纯手动版本更新**：对齐 Antigravity 桌面端设计语言（扁平细分割线账号列表与行内 Gemini 余量摘要、白底细边框药丸按钮、平滑滑动开关、离线内置 **Google Sans** 字体、原生悬浮「查看用量」卡片、零位移原生 `<dialog>` 确认窗与原生 Popover `ⓘ` 说明气泡），配备独立 `25 次/分` 设置冷却保护、「**低额度提醒阈值**」（`10%–50%`）、可选「**跳过重复条款弹窗**」（`skipOnboardingPrompt`，默认关闭）、可折叠「**重启附加参数**」（`relaunchArgs`，切号或更新重启时跨平台透传自定义启动参数，如 `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1`；若使用自定义 `.vbs` 启动脚本需自行转发 `WScript.Arguments`；日志、预警与 MCP 均不暴露明文），以及底部纯手动「**版本更新**」行（默认零后台联网，同时兼容 `.git` 快进与纯 Node 校验的 `.tar.gz` 原子覆盖，更新后提供不改凭证的受保护重启入口）。
 
 ## 使用边界与已知说明
 
@@ -158,8 +158,8 @@
 
 ## 仓库结构
 
-- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.5`）
-- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.5`）
+- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.6`）
+- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.6`）
 - `hooks.json` / `scripts/quota-hook.mjs` — 轻量事件驱动 `PreInvocation` / `PostInvocation` Hook
 - `skills/switch-account/SKILL.md` — 面向 Agent 的 `/switch-account` 技能工作流
 - `sidecars/switcher/main.mjs` — Sidecar HTTP 服务、`fs.watch` 触发刷新、安全门禁与限流
@@ -174,13 +174,13 @@
 - `sidecars/switcher/switcher-worker.mjs` — 脱离进程树的独立切号、原生登录与自动续跑执行器（含休眠保留的原地重载路径）
 - `sidecars/switcher/updater.mjs` — 纯手动 GitHub Release 检查与更新模块（支持 Git 快进与纯 Node USTAR/PAX 归档校验、白名单重定向及原子写入）
 - `sidecars/switcher/public/` — 侧栏 Web UI（`index.html`、`app.js`、`styles.css` 及离线 `fonts/GoogleSans-Latin.woff2`，`OFL-1.1`）
-- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `139` 项，覆盖 `in-place-and-memory.test.mjs`、`switcher.test.mjs`、`mcp-and-hook.test.mjs` 与 `updater-and-resume.test.mjs`）
+- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `172` 项，覆盖 `in-place-and-memory.test.mjs`、`keyring-relaunch-and-hardening.test.mjs`、`mcp-and-hook.test.mjs`、`relaunch-args.test.mjs`、`switcher.test.mjs` 与 `updater-and-resume.test.mjs`）
 - `CHANGELOG.md` / `CHANGELOG.zh-CN.md` — 中英文双语更新日志
 
 ## 运行测试
 
 ```bash
-node --test sidecars/switcher/test/in-place-and-memory.test.mjs sidecars/switcher/test/switcher.test.mjs sidecars/switcher/test/mcp-and-hook.test.mjs sidecars/switcher/test/updater-and-resume.test.mjs
+node --test sidecars/switcher/test/*.test.mjs
 ```
 
 ```bash

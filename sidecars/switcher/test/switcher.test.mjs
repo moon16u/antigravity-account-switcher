@@ -2768,12 +2768,13 @@ test('public UI uses external assets and local quota and native account controls
   const posAutoSwitch = html.search(/\sid\s*=\s*(["'])guard-auto-switch\1/);
   const posDynamicThreshold = html.search(/\sid\s*=\s*(["'])guard-dynamic-threshold\1/);
   const posAutoResume = html.search(/\sid\s*=\s*(["'])guard-auto-resume\1/);
+  const posRelaunchArgs = html.search(/<input\b[^>]*\sid\s*=\s*(["'])guard-relaunch-args\1/);
   const posUpdate = html.search(/\sid\s*=\s*(["'])guard-update-btn\1/);
   assert.ok(posAlertEnabled > 0 && posAlertEnabled < posThreshold);
   assert.ok(posThreshold < posInPlaceSwitch && posInPlaceSwitch < posMemoryMax);
   assert.ok(posMemoryMax < posNaturalPause && posNaturalPause < posSkipOnboarding);
   assert.ok(posSkipOnboarding < posAutoSwitch && posAutoSwitch < posDynamicThreshold);
-  assert.ok(posDynamicThreshold < posAutoResume && posAutoResume < posUpdate);
+  assert.ok(posDynamicThreshold < posAutoResume && posAutoResume < posRelaunchArgs && posRelaunchArgs < posUpdate);
   assert.doesNotMatch(html, /<input\b[^>]*\stype\s*=\s*(?:(["'])checkbox\1|checkbox(?=[\s/>]))/i);
   assert.doesNotMatch(html, /\sid\s*=\s*(?:(["'])guard-save-btn\1|guard-save-btn(?=[\s/>]))/i);
   assert.match(html, /<button\b[^>]*\sclass\s*=\s*(["'])(?:[^"']*\s)?info-tip-btn(?:\s[^"']*)?\1/i);
@@ -2951,7 +2952,7 @@ test('worker changes onboarding only with opt-in and applies the pause only duri
       const { jobPath } = prepareSwitchJob(paths, {
         mode: 'switch', accountId: target.id, env: workerEnv, syncOnboarding, relaunchPauseMs: 10,
       });
-      await runWorker(jobPath, { ...workerEnv, SWITCHER_DRY_RUN: dryRun ? '1' : '0' });
+      await runWorker(jobPath, { ...workerEnv, SWITCHER_DRY_RUN: dryRun ? '1' : '0' }, '', {}, { notifyFailureFn: () => {} });
       const log = readFileSync(paths.logPath, 'utf8');
       rmSync(paths.logPath);
       return log;
@@ -3011,7 +3012,7 @@ test('guard rows stay flush-left and enforce parent-child UI and quota threshold
   }
   const guardForm = html.match(/<div id="guard-settings-form" class="guard-list">([\s\S]*?)\n            <\/div>\s*\n          <\/div>\s*\n        <\/details>/)?.[1];
   assert.ok(guardForm);
-  assert.equal((guardForm.match(/<div(?:\s+id="[^"]+")?\s+class="guard-row(?=["\s])/g) || []).length, 12);
+  assert.equal((guardForm.match(/<div(?:\s+id="[^"]+")?\s+class="guard-row(?=["\s])/g) || []).length, 13);
 
   // 2. Backend + UI parent-child linkages
   const { env, paths } = makeSandbox(t);

@@ -6,6 +6,25 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.6] - 2026-12-27
+
+### Added
+
+- **Cross-platform `Relaunch Extra Arguments` (`relaunchArgs`) setting in Advanced Settings** (fixes [#5](https://github.com/moon16u/antigravity-account-switcher/issues/5)):
+  - Added a compact, default-collapsed **Relaunch extra arguments** row in **Advanced Settings** (expanding on click with **Edit** / **Cancel**, `Enter` to save, `Escape` to cancel, a **Configured** badge with hover preview when set, and full `zh` / `en` localization) so custom launch flags such as `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1` are preserved whenever Antigravity restarts on account switch or plugin update.
+  - Passes configured arguments cleanly via argument arrays across all relaunch paths (`sidecars/switcher/platform.mjs`, `switcher-worker.mjs`): Windows / WSL2 `Antigravity.exe` (both direct launch and `skipVbs: true` fallback), `launch-env-proxy.vbs` / custom `.vbs` launchers (when the `.vbs` forwards `WScript.Arguments`), custom executables, macOS `open -a <app> --args ...`, and Linux desktop binaries.
+  - Strict validation on save (`parseRelaunchArgs` / `normalizeRelaunchArgs`): requires a leading `-` flag, supports single/double quoting (preserving literal `\` for Windows paths), rejects unclosed quotes, standalone `//`-prefixed tokens (blocking Windows `wscript.exe` host-switch injection), ASCII/C1 control characters & Unicode line separators, and enforces a `32`-argument / `512`-character cap; malformed on-disk values degrade safely to empty without breaking startup or switching.
+
+### Security
+
+- **Redacted `relaunchArgs` across logs, alert snapshots, and MCP output** (`sidecars/switcher/switcher-worker.mjs`, `quota-guard.mjs`, `scripts/mcp-server.mjs`):
+  - `switch.log` records only the argument count (`RELAUNCH_ARGS count=<N>`), `quota-alert.json` omits raw `relaunchArgs`, and MCP `get_switcher_status` exposes only `relaunchArgsConfigured` and `relaunchArgsCount` so sensitive flags (such as proxy URLs with credentials) never leak into logs or agent transcripts.
+
+### Tests & Docs
+
+- Added `sidecars/switcher/test/relaunch-args.test.mjs` and registered it in `.github/workflows/ci.yml`, plus isolated a legacy Windows test popup in `switcher.test.mjs`; full isolated test suite expanded to **172 tests** (passing on WSL2 standard & `--use-env-proxy` runs and native Windows).
+- Updated bilingual `README` documentation and refreshed the **Advanced Settings** screenshots (`advanced-settings-en.png` / `advanced-settings-zh.png`).
+
 ## [0.8.5] - 2026-12-24
 
 ### Security

@@ -2,6 +2,7 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { callLsRpc } from './active-work.mjs';
+import { normalizeRelaunchArgs } from './platform.mjs';
 import { atomicWriteFile, isPidAlive, maskEmail, readSafeJsonFile } from './vault.mjs';
 
 const MAX_GUARD_JSON_BYTES = 64 * 1024;
@@ -30,6 +31,7 @@ export const DEFAULT_GUARD_SETTINGS = Object.freeze({
   watchWeekly: true,
   watch5h: true,
   switchDelaySec: 3,
+  relaunchArgs: '',
 });
 
 function clampInt(val, min, max, fallback) {
@@ -53,7 +55,7 @@ function sanitizeText(val, maxLen = 120) {
     .slice(0, maxLen);
 }
 
-export function normalizeGuardSettings(raw, base = DEFAULT_GUARD_SETTINGS) {
+export function normalizeGuardSettings(raw, base = DEFAULT_GUARD_SETTINGS, { strictRelaunchArgs = false } = {}) {
   const fallback = base && typeof base === 'object' && !Array.isArray(base) ? base : {};
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const defaultFor = (key) =>
@@ -71,6 +73,11 @@ export function normalizeGuardSettings(raw, base = DEFAULT_GUARD_SETTINGS) {
     ? pickBool('autoResumeEnabled', defaultBool('autoSwitchEnabled') && defaultBool('autoResumeEnabled'))
     : false;
   const rawMemMax = raw && typeof raw === 'object' && raw.memoryMaxMb !== undefined ? raw.memoryMaxMb : raw?.memoryThresholdMb;
+  const fallbackRelaunchArgs = normalizeRelaunchArgs(defaultFor('relaunchArgs'), { strict: false });
+  const hasRelaunchArgs = Object.hasOwn(src, 'relaunchArgs') && src.relaunchArgs !== undefined;
+  const relaunchArgs = hasRelaunchArgs
+    ? normalizeRelaunchArgs(src.relaunchArgs, { strict: strictRelaunchArgs })
+    : fallbackRelaunchArgs;
 
   return {
     alertEnabled: pickBool('alertEnabled'),
@@ -85,6 +92,7 @@ export function normalizeGuardSettings(raw, base = DEFAULT_GUARD_SETTINGS) {
     watchWeekly: pickBool('watchWeekly'),
     watch5h: pickBool('watch5h'),
     switchDelaySec: clampInt(valueFor('switchDelaySec'), 1, 10, defaultFor('switchDelaySec')),
+    relaunchArgs,
   };
 }
 
@@ -117,7 +125,7 @@ export function saveGuardSettings(paths, patch) {
     throw new Error('MISSING_SETTINGS_PATH');
   }
   const current = loadGuardSettings(paths);
-  const next = normalizeGuardSettings(patch, current);
+  const next = normalizeGuardSettings(patch, current, { strictRelaunchArgs: true });
   atomicWriteFile(paths.settingsPath, JSON.stringify({ v: 1, ...next }, null, 2) + '\n', 0o600);
   return next;
 }
@@ -276,7 +284,7 @@ function sanitizeCandidateSnapshot(cand) {
 }
 
 function normalizeAlertSnapshot(snapshot) {
-  const settings = normalizeGuardSettings(snapshot.settings);
+  const { relaunchArgs: _omittedRelaunchArgs, ...settings } = normalizeGuardSettings(snapshot.settings);
   const triggeredBuckets = Array.isArray(snapshot.triggeredBuckets)
     ? snapshot.triggeredBuckets.filter((b) => b === 'gemini-weekly' || b === 'gemini-5h')
     : [];

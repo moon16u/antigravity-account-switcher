@@ -186,6 +186,21 @@
                 </div>
                 <button id="guard-auto-resume" type="button" class="guard-switch" role="switch" aria-checked="false" aria-labelledby="guard-auto-resume-label" disabled></button>
               </div>
+              <div id="guard-relaunch-args-row" class="guard-row guard-row-expandable">
+                <div class="guard-row-label">
+                  <span id="guard-relaunch-args-label">重启附加参数</span>
+                  <span id="guard-relaunch-args-badge" class="guard-version-tag hidden" hidden></span>
+                  <span class="info-tip">
+                    <button type="button" class="info-tip-btn" aria-label="设置说明" aria-describedby="guard-relaunch-args-tip" interestfor="guard-relaunch-args-tip" popovertarget="guard-relaunch-args-tip"></button>
+                    <span id="guard-relaunch-args-tip" class="info-tip-popover" role="tooltip" popover="hint">切号或重启 Antigravity 时附加的命令行参数（留空表示不附加，例如 --remote-debugging-port=0 --remote-debugging-address=127.0.0.1）；若使用 .vbs 启动器（如 launch-env-proxy.vbs），需确保脚本转发 WScript.Arguments。</span>
+                  </span>
+                </div>
+                <button type="button" id="guard-relaunch-args-edit" class="btn btn-pill btn-sm" aria-expanded="false" aria-controls="guard-relaunch-args-editor" disabled>编辑</button>
+                <div id="guard-relaunch-args-editor" class="guard-relaunch-args-controls hidden" hidden>
+                  <input id="guard-relaunch-args" class="guard-text-input" type="text" maxlength="512" spellcheck="false" autocomplete="off" disabled>
+                  <button type="button" id="guard-relaunch-args-save" class="btn btn-pill btn-sm" disabled>保存</button>
+                </div>
+              </div>
 
               <div class="guard-row guard-row-update">
                 <div class="guard-row-label">

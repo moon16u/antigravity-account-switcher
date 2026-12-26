@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { callLsRpc, detectActiveWork } from '../sidecars/switcher/active-work.mjs';
 import { createMemoryMonitor, shouldForceFullRestartForMemory } from '../sidecars/switcher/memory-monitor.mjs';
-import { resolveWindowsDirs, spawnDetachedWorker } from '../sidecars/switcher/platform.mjs';
+import { resolveRelaunchArgList, resolveWindowsDirs, spawnDetachedWorker } from '../sidecars/switcher/platform.mjs';
 import {
   computeNaturalPauseMs,
   computeSessionThresholds,
@@ -35,7 +35,7 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = join(__dirname, '..', 'sidecars', 'switcher', 'switcher-worker.mjs');
 const MAX_RPC_BUFFER_BYTES = 2 * 1024 * 1024;
-const SERVER_VERSION = '0.8.5';
+const SERVER_VERSION = '0.8.6';
 const FIXED_RESUME_MESSAGE = '账号已切换完成，请继续刚才未完成的任务。';
 
 export const MCP_TOOLS = Object.freeze([
@@ -216,6 +216,8 @@ export function createMcpHandlers(options = {}) {
     if (name === 'get_switcher_status') {
       const ctx = await resolveLiveContext();
       const settings = toEffectiveSettings(loadGuardSettings(paths));
+      const { relaunchArgs, ...safeSettings } = settings;
+      const relaunchArgsCount = resolveRelaunchArgList(relaunchArgs).length;
       const memoryUsage = settings.inPlaceSwitchEnabled ? await memoryMonitor.sample().catch(() => null) : null;
       return toolResult({
         ok: true,
@@ -227,7 +229,11 @@ export function createMcpHandlers(options = {}) {
         ),
         activeAccountId: ctx.activeAccount?.id || '',
         accountCount: ctx.accounts.length,
-        settings,
+        settings: {
+          ...safeSettings,
+          relaunchArgsConfigured: relaunchArgsCount > 0,
+          relaunchArgsCount,
+        },
         inPlaceSwitchAvailable: inPlaceFeatureEnabled,
         quotaAlert: readQuotaAlertSnapshot(paths),
         lastSwitchResult: readLastSwitchResult(paths),

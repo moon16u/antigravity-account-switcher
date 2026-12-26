@@ -16,6 +16,9 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 const MAX_APP_STORAGE_BYTES = 8 * 1024 * 1024;
+export const MAX_RELAUNCH_ARGS_LENGTH = 512;
+export const MAX_RELAUNCH_ARGS_COUNT = 32;
+const RELAUNCH_CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 const WSL_SYSTEM32 = '/mnt/c/Windows/System32';
 const RELAUNCH_STRIP_ENV_KEYS = new Set([
   'ELECTRON_RUN_AS_NODE',
@@ -65,16 +68,99 @@ function isRegularDir(dirPath) {
   }
 }
 
-function detachChild(bin, args, { windowsHide = false, env = process.env } = {}) {
-  const child = spawn(bin, args, {
+export function parseRelaunchArgs(raw, { strict = true } = {}) {
+  const fail = () => {
+    if (strict) throw new Error('INVALID_RELAUNCH_ARGS');
+    return [];
+  };
+  if (raw === null || raw === undefined) return [];
+  if (typeof raw !== 'string') return fail();
+  if (RELAUNCH_CONTROL_CHAR_RE.test(raw)) return fail();
+  if (raw.length > MAX_RELAUNCH_ARGS_LENGTH) return fail();
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+
+  const tokens = [];
+  let current = '';
+  let quote = '';
+  let inToken = false;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = '';
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+
+  if (quote) return fail();
+  if (inToken) tokens.push(current);
+  if (tokens.length > MAX_RELAUNCH_ARGS_COUNT) return fail();
+  if (tokens.length > 0 && !tokens[0].startsWith('-')) return fail();
+  if (tokens.some((token) => token.startsWith('//'))) return fail();
+  return tokens;
+}
+
+export function normalizeRelaunchArgs(raw, { strict = true } = {}) {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw !== 'string') {
+    if (strict) throw new Error('INVALID_RELAUNCH_ARGS');
+    return '';
+  }
+  const tokens = parseRelaunchArgs(raw, { strict });
+  if (tokens.length === 0) return '';
+  return raw.trim();
+}
+
+export function resolveRelaunchArgList(relaunchArgs) {
+  if (Array.isArray(relaunchArgs)) {
+    if (relaunchArgs.length === 0 || relaunchArgs.length > MAX_RELAUNCH_ARGS_COUNT) {
+      return [];
+    }
+    let totalLength = 0;
+    for (const item of relaunchArgs) {
+      if (typeof item !== 'string' || RELAUNCH_CONTROL_CHAR_RE.test(item) || item.startsWith('//')) {
+        return [];
+      }
+      totalLength += item.length;
+    }
+    if (totalLength > MAX_RELAUNCH_ARGS_LENGTH || !relaunchArgs[0].startsWith('-')) {
+      return [];
+    }
+    return [...relaunchArgs];
+  }
+  return parseRelaunchArgs(relaunchArgs, { strict: false });
+}
+
+function detachChild(bin, args, { windowsHide = false, env = process.env, spawnFn = spawn } = {}) {
+  const child = spawnFn(bin, args, {
     detached: true,
     stdio: 'ignore',
     cwd: safeHomeCwd(),
     env,
     ...(windowsHide ? { windowsHide: true } : {}),
   });
-  child.on('error', () => {});
-  child.unref();
+  child?.on?.('error', () => {});
+  child?.unref?.();
   return child;
 }
 
@@ -498,10 +584,11 @@ export function spawnDetachedWorker(
 export function relaunchAntigravity(
   env = process.env,
   runtime = detectRuntime(env),
-  { capturedLinuxExe = '', skipVbs = false } = {}
+  { capturedLinuxExe = '', skipVbs = false, relaunchArgs = [], spawnFn = spawn, existsFn = existsSync } = {}
 ) {
   const dirs = resolveWindowsDirs(env, runtime);
   const childEnv = buildRelaunchEnv(env);
+  const extraArgs = resolveRelaunchArgList(relaunchArgs);
   const custom = String(env?.ANTIGRAVITY_SWITCHER_RELAUNCH_EXE || '').trim();
 
   if (custom && isRegularNonSymlink(custom)) {
@@ -510,13 +597,13 @@ export function relaunchAntigravity(
       if (!skipVbs) {
         const wscript = runtime === 'win32' ? join(dirs.system32, 'wscript.exe') : `${WSL_SYSTEM32}/wscript.exe`;
         const arg = runtime === 'wsl' ? wslPathToWinPath(custom) : custom;
-        if (existsSync(wscript)) {
-          detachChild(wscript, [arg], { windowsHide: false, env: childEnv });
+        if (existsFn(wscript)) {
+          detachChild(wscript, [arg, ...extraArgs], { windowsHide: false, env: childEnv, spawnFn });
           return 'RELAUNCH_CUSTOM_VBS_OK';
         }
       }
     } else {
-      detachChild(custom, [], { windowsHide: false, env: childEnv });
+      detachChild(custom, extraArgs, { windowsHide: false, env: childEnv, spawnFn });
       return 'RELAUNCH_CUSTOM_EXE_OK';
     }
   }
@@ -531,9 +618,9 @@ export function relaunchAntigravity(
         : dirs.appDataWsl
           ? `${dirs.appDataWsl}/Antigravity/launch-env-proxy.vbs`
           : '';
-    if (!skipVbs && vbsPath && isRegularNonSymlink(vbsPath) && existsSync(wscript)) {
+    if (!skipVbs && vbsPath && isRegularNonSymlink(vbsPath) && existsFn(wscript)) {
       const vbsWinArg = runtime === 'wsl' ? wslPathToWinPath(vbsPath) : vbsPath;
-      detachChild(wscript, [vbsWinArg], { windowsHide: false, env: childEnv });
+      detachChild(wscript, [vbsWinArg, ...extraArgs], { windowsHide: false, env: childEnv, spawnFn });
       return 'RELAUNCH_VBS_OK';
     }
 
@@ -558,7 +645,7 @@ export function relaunchAntigravity(
 
     for (const exe of exeCandidates) {
       if (isRegularNonSymlink(exe)) {
-        detachChild(exe, [], { windowsHide: false, env: childEnv });
+        detachChild(exe, extraArgs, { windowsHide: false, env: childEnv, spawnFn });
         return 'RELAUNCH_EXE_OK';
       }
     }
@@ -578,8 +665,9 @@ export function relaunchAntigravity(
     } else {
       target = 'Antigravity';
     }
-    if (!existsSync('/usr/bin/open')) return 'RELAUNCH_SKIPPED_MISSING_BIN';
-    detachChild('/usr/bin/open', ['-a', target], { env: childEnv });
+    if (!existsFn('/usr/bin/open')) return 'RELAUNCH_SKIPPED_MISSING_BIN';
+    const openArgs = extraArgs.length ? ['-a', target, '--args', ...extraArgs] : ['-a', target];
+    detachChild('/usr/bin/open', openArgs, { env: childEnv, spawnFn });
     return 'RELAUNCH_MACOS_OK';
   }
 
@@ -591,9 +679,9 @@ export function relaunchAntigravity(
   ].filter(Boolean);
   for (const cand of linuxCandidates) {
     try {
-      if (existsSync(cand) && statSync(cand).isFile()) {
+      if (existsFn(cand) && statSync(cand).isFile()) {
         const resolved = realpathSync(cand);
-        detachChild(resolved, [], { env: childEnv });
+        detachChild(resolved, extraArgs, { env: childEnv, spawnFn });
         return 'RELAUNCH_LINUX_OK';
       }
     } catch {

@@ -150,6 +150,15 @@
       guardAutoSwitchTip: '中风险：开启后授权 Agent 在低额度或指令下，且无其他并发会话或任务时自主切号，高频切换可能增加账号关联风险。',
       guardAutoResumeLabel: '切号后自动续跑',
       guardAutoResumeTip: '中风险：桌面端应用重启就绪后自动唤醒当前会话继续任务；需开启「Agent 自主切号」后才可启用。',
+      guardRelaunchArgsLabel: '重启附加参数',
+      guardRelaunchArgsTip: '切号或重启 Antigravity 时附加的命令行参数（留空表示不附加，例如 --remote-debugging-port=0 --remote-debugging-address=127.0.0.1）；若使用 .vbs 启动器（如 launch-env-proxy.vbs），需确保脚本转发 WScript.Arguments。',
+      guardRelaunchArgsPlaceholder: '留空则不附加，如 --remote-debugging-port=0',
+      guardRelaunchArgsConfigured: '已配置',
+      guardRelaunchArgsEditBtn: '编辑',
+      guardRelaunchArgsEditLabel: '编辑重启附加参数',
+      guardRelaunchArgsCancelLabel: '取消编辑重启附加参数',
+      guardRelaunchArgsSaveBtn: '保存',
+      guardRelaunchArgsSaveLabel: '保存重启附加参数',
       guardSkipOnboardingLabel: '跳过重复条款弹窗',
       guardSkipOnboardingTip: '低风险：切号时同步更新本地引导记录，减少重复弹出的条款确认窗；关闭则不改动应用配置。',
       guardInPlaceSwitchLabel: '免重启切号',
@@ -180,6 +189,9 @@
       noticeGuardCooldown: '高级设置保护中，请 {sec} 秒后再试',
       noticeGuardCooldownFallback: '高级设置保护中，请稍后再试',
       errGuardSave: '无法更新高级设置',
+      noticeRelaunchArgsSaved: '已保存重启附加参数',
+      noticeRelaunchArgsCleared: '已清除重启附加参数',
+      errRelaunchArgsInvalid: '附加启动参数格式无效：需以 - 开头、不能包含 // 开头参数、引号完整、不含换行或控制字符，且不超过 32 项 / 512 字符。',
       switchResultKeyringClearFailed: '上次切换（{target}）时未能确认清理 Windows 凭据管理器，如当前仍停留在旧账号，请检查安全软件拦截或重新切换。',
       switchResultRelaunchFailed: '上次切换已更新凭证，但未能自动重开 Antigravity，请查看日志并确认路径配置。',
       switchResultLsStillRunning: '上次切换因本地 language_server 未能及时退出而中止，请稍后重试。',
@@ -300,6 +312,15 @@
       guardAutoSwitchTip: 'Medium risk: Allows the Agent to switch accounts autonomously on low quota or explicit instruction when no other chats or tasks are active. Frequent switching may increase account-linkage risk.',
       guardAutoResumeLabel: 'Auto-Resume After Switch',
       guardAutoResumeTip: 'Medium risk: Automatically resumes the current conversation after the desktop app restarts; requires "Agent Autonomous Switch" to be enabled.',
+      guardRelaunchArgsLabel: 'Relaunch Extra Arguments',
+      guardRelaunchArgsTip: 'CLI flags passed when restarting Antigravity on account switch or restart (leave blank for none; e.g. --remote-debugging-port=0 --remote-debugging-address=127.0.0.1). If using a .vbs launcher (such as launch-env-proxy.vbs), ensure it forwards WScript.Arguments.',
+      guardRelaunchArgsPlaceholder: 'e.g. --remote-debugging-port=0',
+      guardRelaunchArgsConfigured: 'Configured',
+      guardRelaunchArgsEditBtn: 'Edit',
+      guardRelaunchArgsEditLabel: 'Edit relaunch extra arguments',
+      guardRelaunchArgsCancelLabel: 'Cancel editing relaunch extra arguments',
+      guardRelaunchArgsSaveBtn: 'Save',
+      guardRelaunchArgsSaveLabel: 'Save relaunch extra arguments',
       guardSkipOnboardingLabel: 'Skip Repeated Onboarding Modal',
       guardSkipOnboardingTip: 'Low risk: Updates the local onboarding state on switch to reduce repeated terms prompts; leave off to avoid modifying app settings.',
       guardInPlaceSwitchLabel: 'Switch Without Restart',
@@ -330,6 +351,9 @@
       noticeGuardCooldown: 'Advanced Settings cooling down — please try again in {sec}s',
       noticeGuardCooldownFallback: 'Advanced Settings cooling down — please try again shortly',
       errGuardSave: 'Could not update advanced settings',
+      noticeRelaunchArgsSaved: 'Relaunch extra arguments saved',
+      noticeRelaunchArgsCleared: 'Relaunch extra arguments cleared',
+      errRelaunchArgsInvalid: 'Invalid relaunch arguments: must start with "-", no "//"-prefixed arguments, balanced quotes, no control characters, and at most 32 items / 512 characters.',
       switchResultKeyringClearFailed: 'The last switch ({target}) could not confirm clearing Windows Credential Manager. If the previous account is still active, check security software or retry switching.',
       switchResultRelaunchFailed: 'Credentials were updated on the last switch, but Antigravity did not relaunch automatically. Check Recent Switch Logs to inspect the relaunch path.',
       switchResultLsStillRunning: 'The last switch aborted because the local language_server did not exit in time. Please try again.',
@@ -363,6 +387,10 @@
     usageById: {}, // { [id]: { status, data, source, capturedAt, isStale, estimatedAnyReset, hasSnapshot, error } }
     usageLastFetchAt: {}, // { [id]: number }
     guardPatch: {},
+    relaunchArgsEditing: false,
+    relaunchArgsDraft: null,
+    relaunchArgsSaving: false,
+    relaunchArgsNoticeText: '',
     update: {
       status: 'idle', // 'idle' | 'checking' | 'up-to-date' | 'available' | 'updating' | 'updated' | 'error'
       latestVersion: '',
@@ -469,7 +497,7 @@
 
   function showNotice(text, kind = 'ok', { autoHideMs = 0 } = {}) {
     if (state.noticeTimer) {
-      clearTimeout(state.noticeTimer);
+      if (typeof clearTimeout === 'function') clearTimeout(state.noticeTimer);
       state.noticeTimer = null;
     }
     const box = el('notice');
@@ -482,7 +510,7 @@
     }
     box.className = `notice notice-${kind}`;
     box.textContent = text;
-    if (autoHideMs > 0) {
+    if (autoHideMs > 0 && typeof setTimeout === 'function') {
       state.noticeTimer = setTimeout(() => {
         state.noticeTimer = null;
         if (el('notice').textContent === text) {
@@ -937,6 +965,20 @@
     el('guard-auto-switch-tip').textContent = t('guardAutoSwitchTip');
     el('guard-auto-resume-label').textContent = t('guardAutoResumeLabel');
     el('guard-auto-resume-tip').textContent = t('guardAutoResumeTip');
+    const relaunchArgsLabel = el('guard-relaunch-args-label');
+    if (relaunchArgsLabel) relaunchArgsLabel.textContent = t('guardRelaunchArgsLabel');
+    const relaunchArgsTip = el('guard-relaunch-args-tip');
+    if (relaunchArgsTip) relaunchArgsTip.textContent = t('guardRelaunchArgsTip');
+    const relaunchArgsInput = el('guard-relaunch-args');
+    if (relaunchArgsInput) {
+      relaunchArgsInput.placeholder = t('guardRelaunchArgsPlaceholder');
+      relaunchArgsInput.setAttribute('aria-label', t('guardRelaunchArgsLabel'));
+    }
+    const relaunchArgsSave = el('guard-relaunch-args-save');
+    if (relaunchArgsSave) {
+      relaunchArgsSave.textContent = t('guardRelaunchArgsSaveBtn');
+      relaunchArgsSave.setAttribute('aria-label', t('guardRelaunchArgsSaveLabel'));
+    }
     el('guard-skip-onboarding-label').textContent = t('guardSkipOnboardingLabel');
     el('guard-skip-onboarding-tip').textContent = t('guardSkipOnboardingTip');
     el('guard-in-place-switch-label').textContent = t('guardInPlaceSwitchLabel');
@@ -1500,6 +1542,80 @@
     return Boolean(fallback);
   }
 
+  function getSavedRelaunchArgs() {
+    const raw = state.data?.settings?.relaunchArgs;
+    return typeof raw === 'string' ? raw : '';
+  }
+
+  function syncRelaunchArgsControls() {
+    const input = el('guard-relaunch-args');
+    const saveBtn = el('guard-relaunch-args-save');
+    const editBtn = el('guard-relaunch-args-edit');
+    const editor = el('guard-relaunch-args-editor');
+    const badge = el('guard-relaunch-args-badge');
+    if (!input || !saveBtn) return;
+
+    const disabled = guardSettingsDisabled();
+    const savedValue = getSavedRelaunchArgs();
+    const editing = Boolean(state.relaunchArgsEditing);
+    const hasConfigured = Boolean(savedValue.trim());
+
+    if (badge) {
+      badge.textContent = hasConfigured ? t('guardRelaunchArgsConfigured') : '';
+      badge.title = hasConfigured ? savedValue : '';
+      badge.hidden = !hasConfigured;
+      badge.classList.toggle('hidden', !hasConfigured);
+    }
+
+    if (editBtn) {
+      editBtn.textContent = editing ? t('cancelBtn') : t('guardRelaunchArgsEditBtn');
+      editBtn.setAttribute('aria-label', editing ? t('guardRelaunchArgsCancelLabel') : t('guardRelaunchArgsEditLabel'));
+      editBtn.setAttribute('aria-expanded', String(editing));
+      editBtn.disabled = disabled || state.relaunchArgsSaving;
+    }
+
+    if (editor) {
+      editor.hidden = !editing;
+      editor.classList.toggle('hidden', !editing);
+    }
+
+    if (state.relaunchArgsDraft === null && document.activeElement !== input) {
+      input.value = savedValue;
+    }
+    input.disabled = disabled;
+    input.readOnly = state.relaunchArgsSaving;
+    const isDirty = input.value.trim() !== savedValue.trim();
+    saveBtn.disabled = disabled || state.relaunchArgsSaving || !isDirty;
+  }
+
+  function openRelaunchArgsEdit() {
+    if (guardSettingsDisabled() || state.relaunchArgsSaving) return;
+    const input = el('guard-relaunch-args');
+    state.relaunchArgsEditing = true;
+    state.relaunchArgsDraft = null;
+    state.relaunchArgsNoticeText = '';
+    if (input) input.value = getSavedRelaunchArgs();
+    syncRelaunchArgsControls();
+    input?.focus?.({ preventScroll: true });
+  }
+
+  function cancelRelaunchArgsEdit({ restoreFocus = false } = {}) {
+    if (!state.relaunchArgsEditing || state.relaunchArgsSaving) return;
+    state.relaunchArgsEditing = false;
+    state.relaunchArgsDraft = null;
+    const notice = el('notice');
+    if (state.relaunchArgsNoticeText && notice && notice.textContent === state.relaunchArgsNoticeText) {
+      showNotice('');
+    }
+    state.relaunchArgsNoticeText = '';
+    const input = el('guard-relaunch-args');
+    if (input) input.value = getSavedRelaunchArgs();
+    syncRelaunchArgsControls();
+    if (restoreFocus) {
+      el('guard-relaunch-args-edit')?.focus?.({ preventScroll: true });
+    }
+  }
+
   function renderGuardSettings() {
     const disabled = guardSettingsDisabled();
     const settings = { ...state.data?.settings, ...state.guardPatch };
@@ -1565,6 +1681,7 @@
     guardMemoryCurrent.textContent = inPlaceEnabled && totalUsageMb > 0
       ? formatMemorySize(totalUsageMb)
       : '';
+    syncRelaunchArgsControls();
     renderUpdateRow(state.data);
   }
 
@@ -1775,6 +1892,98 @@
           if (state.guardPatch[field] === patch[field]) delete state.guardPatch[field];
         }
         renderGuardSettings();
+      }
+    });
+    await guardSaveQueue;
+  }
+
+  async function saveRelaunchArgs() {
+    if (guardSettingsDisabled() || state.relaunchArgsSaving) return;
+    const input = el('guard-relaunch-args');
+    if (!input) return;
+    const rawValue = input.value;
+    const nextValue = rawValue.trim();
+    const savedValue = getSavedRelaunchArgs();
+    if (nextValue === savedValue.trim()) {
+      if (rawValue !== savedValue) input.value = savedValue;
+      state.relaunchArgsDraft = null;
+      syncRelaunchArgsControls();
+      return;
+    }
+
+    const editor = el('guard-relaunch-args-editor');
+    const saveBtn = el('guard-relaunch-args-save');
+    const activeBeforeSave = document.activeElement;
+    const hadEditorFocus = Boolean(
+      activeBeforeSave && (activeBeforeSave === input || activeBeforeSave === saveBtn || editor?.contains?.(activeBeforeSave))
+    );
+
+    state.relaunchArgsDraft = rawValue;
+    state.relaunchArgsSaving = true;
+    syncRelaunchArgsControls();
+
+    guardSaveQueue = guardSaveQueue.then(async () => {
+      let data;
+      let saved = false;
+      try {
+        data = await apiPost('/api/settings/update', { relaunchArgs: nextValue });
+        if (!data?.settings) throw new Error(t('errGuardSave'));
+        saved = true;
+      } catch (err) {
+        if (err?.status === 429 || err?.code === 'RATE_LIMITED') {
+          const sec = err.retryAfterSec || 0;
+          const message = sec ? t('noticeGuardCooldown', { sec }) : t('noticeGuardCooldownFallback');
+          state.relaunchArgsNoticeText = '';
+          showNotice(message, 'warn', { autoHideMs: Math.min(6000, Math.max(3000, sec * 1000)) });
+        } else if (err?.status === 400 || err?.code === 'INVALID_RELAUNCH_ARGS') {
+          const rawMsg = typeof err?.message === 'string' ? err.message.trim() : '';
+          const hasCjk = /[\u4e00-\u9fff]/.test(rawMsg);
+          const message = !rawMsg || (state.lang === 'en' && hasCjk)
+            ? t('errRelaunchArgsInvalid')
+            : rawMsg;
+          state.relaunchArgsNoticeText = message;
+          showNotice(message, 'err');
+        } else {
+          data = await apiPost('/api/state').catch(() => null);
+          const rawMsg = typeof err?.message === 'string' ? err.message.trim() : '';
+          const hasCjk = /[\u4e00-\u9fff]/.test(rawMsg);
+          const message = !rawMsg || (state.lang === 'en' && hasCjk)
+            ? t('errGuardSave')
+            : rawMsg;
+          state.relaunchArgsNoticeText = message;
+          showNotice(message, 'err');
+        }
+      } finally {
+        if (data?.settings) {
+          const { settings, logs, quotaAlert } = data;
+          state.data = { ...state.data, settings, logs, quotaAlert, memoryUsage: data.memoryUsage ?? state.data?.memoryUsage };
+          renderLogs(state.data);
+        }
+        state.relaunchArgsSaving = false;
+        let shouldRestoreEditFocus = false;
+        if (saved) {
+          const confirmedValue = getSavedRelaunchArgs();
+          state.relaunchArgsNoticeText = '';
+          if (state.relaunchArgsDraft === rawValue) {
+            const activeAfterSave = document.activeElement;
+            const hasEditorFocusNow = Boolean(
+              activeAfterSave && (activeAfterSave === input || activeAfterSave === saveBtn || editor?.contains?.(activeAfterSave))
+            );
+            shouldRestoreEditFocus = hadEditorFocus || hasEditorFocusNow;
+            state.relaunchArgsDraft = null;
+            state.relaunchArgsEditing = false;
+            input.value = confirmedValue;
+          }
+          showNotice(
+            confirmedValue ? t('noticeRelaunchArgsSaved') : t('noticeRelaunchArgsCleared'),
+            'ok',
+            { autoHideMs: 3000 }
+          );
+        }
+        renderGuardSettings();
+        if (shouldRestoreEditFocus && !state.relaunchArgsEditing) {
+          el('guard-relaunch-args-edit')?.focus?.({ preventScroll: true });
+        }
       }
     });
     await guardSaveQueue;
@@ -2184,6 +2393,46 @@
     memoryMax.addEventListener('change', () => {
       void saveGuardSetting('memoryMaxMb', Number(memoryMax.value));
     });
+    const relaunchArgsEdit = el('guard-relaunch-args-edit');
+    const relaunchArgsInput = el('guard-relaunch-args');
+    const relaunchArgsSave = el('guard-relaunch-args-save');
+    if (relaunchArgsEdit) {
+      relaunchArgsEdit.addEventListener('click', () => {
+        if (state.relaunchArgsEditing) cancelRelaunchArgsEdit();
+        else openRelaunchArgsEdit();
+      });
+    }
+    if (relaunchArgsInput) {
+      relaunchArgsInput.addEventListener('input', () => {
+        state.relaunchArgsDraft = relaunchArgsInput.value;
+        syncRelaunchArgsControls();
+      });
+      relaunchArgsInput.addEventListener('blur', () => {
+        if (state.relaunchArgsSaving) return;
+        const savedValue = getSavedRelaunchArgs();
+        if (relaunchArgsInput.value.trim() === savedValue.trim()) {
+          state.relaunchArgsDraft = null;
+          if (relaunchArgsInput.value !== savedValue) {
+            relaunchArgsInput.value = savedValue;
+          }
+          syncRelaunchArgsControls();
+        }
+      });
+      relaunchArgsInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && !event.isComposing) {
+          event.preventDefault();
+          void saveRelaunchArgs();
+        } else if (event.key === 'Escape' && !event.isComposing) {
+          event.preventDefault();
+          cancelRelaunchArgsEdit({ restoreFocus: true });
+        }
+      });
+    }
+    if (relaunchArgsSave) {
+      relaunchArgsSave.addEventListener('click', () => {
+        void saveRelaunchArgs();
+      });
+    }
     const updateBtn = el('guard-update-btn');
     if (updateBtn) {
       updateBtn.addEventListener('click', () => {

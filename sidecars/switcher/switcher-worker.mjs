@@ -22,6 +22,7 @@ import {
   readRunInBackgroundSetting,
   relaunchAntigravity,
   resolveLanguageServerCandidates,
+  resolveRelaunchArgList,
   resolveWindowsDirs,
   syncOnboardingLastLoginUsername,
 } from './platform.mjs';
@@ -1329,7 +1330,19 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
         appendSwitchLog(paths, `NATURAL_PAUSE ms=${pauseMs}`);
         await sleepFn(pauseMs);
       }
-      relaunchCode = relaunchFn(effectiveEnv, runtime, stopInfo);
+      let rawRelaunchArgs = job.relaunchArgs;
+      if (rawRelaunchArgs === undefined || rawRelaunchArgs === null) {
+        try {
+          rawRelaunchArgs = loadGuardSettings(paths).relaunchArgs;
+        } catch {
+          rawRelaunchArgs = '';
+        }
+      }
+      const extraArgs = resolveRelaunchArgList(rawRelaunchArgs);
+      if (extraArgs.length > 0) {
+        appendSwitchLog(paths, `RELAUNCH_ARGS count=${extraArgs.length}`);
+      }
+      relaunchCode = relaunchFn(effectiveEnv, runtime, { ...stopInfo, relaunchArgs: extraArgs });
       appendSwitchLog(paths, relaunchCode);
 
       if (
@@ -1342,7 +1355,7 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
           appendSwitchLog(paths, 'RELAUNCH_VERIFIED source=vbs');
         } else {
           appendSwitchLog(paths, 'RELAUNCH_VBS_NO_PROCESS_FALLBACK');
-          relaunchCode = relaunchFn(effectiveEnv, runtime, { ...stopInfo, skipVbs: true });
+          relaunchCode = relaunchFn(effectiveEnv, runtime, { ...stopInfo, skipVbs: true, relaunchArgs: extraArgs });
           appendSwitchLog(paths, relaunchCode);
           if (String(relaunchCode).startsWith('RELAUNCH_SKIPPED')) {
             relaunchFailed = true;

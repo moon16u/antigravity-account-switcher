@@ -6,6 +6,25 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.6] - 2026-12-27
+
+### 新增
+
+- **高级设置新增跨平台「重启附加参数」（`relaunchArgs`）配置项**（修复 [#5](https://github.com/moon16u/antigravity-account-switcher/issues/5)）：
+  - 在「高级设置」中新增默认收起为单行的「**重启附加参数**」行（已配置时展示轻巧的 `已配置` 标签，点击「编辑」展开输入框与保存按钮，支持 `Enter` 保存、`Esc` 取消还原草稿，完整适配中英文），用于保留切号或更新重启 Antigravity 时需要的自定义启动参数（如 `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1`）。
+  - 全平台统一经参数数组透传（`sidecars/switcher/platform.mjs`、`switcher-worker.mjs`）：覆盖 Windows / WSL2 直接拉起 `Antigravity.exe`、`launch-env-proxy.vbs` 及 `skipVbs` 自动回退、自定义可执行文件 / `.vbs` 启动器（需 `.vbs` 脚本自身转发 `WScript.Arguments`）、macOS `open -a <app> --args ...` 与 Linux 桌面端。
+  - 保存时执行严格校验（`parseRelaunchArgs` / `normalizeRelaunchArgs`）：要求首项以 `-` 开头、支持单/双引号分组（保留引号内 Windows 路径反斜杠 `\`）、拒绝未闭合引号、独立 `//` 开头参数（防止 Windows `wscript.exe` 宿主开关注入）、ASCII/C1 控制字符及 Unicode 行分隔符，上限 `32` 项 / `512` 字符；读取磁盘配置时自动容错降级为空，不影响启动与切号。
+
+### 安全加固
+
+- **全链路脱敏 `relaunchArgs`，防止敏感参数泄漏**（`sidecars/switcher/switcher-worker.mjs`、`quota-guard.mjs`、`scripts/mcp-server.mjs`）：
+  - `switch.log` 仅记录参数条数（`RELAUNCH_ARGS count=<N>`），`quota-alert.json` 不落盘原始 `relaunchArgs`，MCP `get_switcher_status` 仅返回脱敏后的 `relaunchArgsConfigured` 与 `relaunchArgsCount`，避免代理账密等参数进入日志或 Agent 对话上下文。
+
+### 测试与文档
+
+- 新增 `sidecars/switcher/test/relaunch-args.test.mjs` 并纳入 `.github/workflows/ci.yml` 必跑清单，同时隔离了 `switcher.test.mjs` 中一条老单测在 Windows 真机运行时的弹窗副作用；全隔离回归测试扩充至 **172 项**（WSL2 常规 / `--use-env-proxy` 及 Windows 原生均全绿）。
+- 同步更新中英文 README 文档与「高级设置」高清截图（`advanced-settings-zh.png` / `advanced-settings-en.png`）。
+
 ## [0.8.5] - 2026-12-24
 
 ### 安全加固

@@ -51,11 +51,11 @@ A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **
   - **Active-Work Guard**: checks running conversations, background tasks, terminals, and user child processes before closing the desktop app, pausing with **Recheck & Switch**, **Cancel**, or audited **Force Switch** (`FORCE_SWITCH_REQUESTED`).
 - **Event-Driven Quota Alerts, MCP Tools & Hard Agent Permission Gate**:
   - **Conversation-driven monitoring**: `PostInvocation` (`hooks.json` → `scripts/quota-hook.mjs`) writes a throttled local trigger file watched by the Sidecar via `fs.watch`, updating `quota-alert.json` only during active conversations (also synced at zero extra RPC cost whenever you inspect live usage in the panel; strictly zero idle requests). `PreInvocation` reads the local snapshot in milliseconds and injects per-conversation, per-level alerts (**`soft`** wrap-up reminder → **`hard`** switch alert).
-  - **Bundled stdio MCP server (`0.8.5`) & `/switch-account` skill**: exposes `get_switcher_status`, `list_accounts`, `get_quota` (live local RPC for active account, local snapshot projection for inactive accounts), and `switch_account` (`pickBest: true` ranks from local snapshots with least-recently-used unsnapshotted fallback).
+  - **Bundled stdio MCP server (`0.8.6`) & `/switch-account` skill**: exposes `get_switcher_status`, `list_accounts`, `get_quota` (live local RPC for active account, local snapshot projection for inactive accounts), and `switch_account` (`pickBest: true` ranks from local snapshots with least-recently-used unsnapshotted fallback).
   - **Hard Permission Gate (`Agent Autonomous Switch`, default OFF)**:
     - When **OFF**, the Agent is strictly **read-only** (status, quota, low-quota reminders). Calling `switch_account` fails closed at the MCP server with `AGENT_SWITCH_DISABLED`, both **Dynamic Threshold Range** and **Auto-Resume After Switch** are dimmed in the UI, and manual low-quota alerts evaluate against your exact **Low-Quota Alert Threshold**.
     - When **ON**, the Agent is authorized to switch on request or at the low-quota hard floor (still protected by the active-work guard), and **Dynamic Threshold Range** (`dynamicThresholdEnabled`) plus **Auto-Resume After Switch** can be toggled independently to wake your conversation once the new backend is ready (automatically skipping duplicate wakeups if Antigravity's native restart-resume has already resumed the conversation).
-  - **Native-Style UI, Clean Advanced Settings & Manual Release Updater**: aligned with Antigravity Desktop's design language (flat hairline-divided account list with inline Gemini quota badges, outlined pill buttons, smooth sliding toggle switches, bundled offline **Google Sans** font, floating `View Usage` popovers, native `<dialog>` confirmations with zero layout shift, and native popover `ⓘ` tooltips), dedicated `25 req/min` settings rate-limit cooldown, **Low-Quota Alert Threshold** (`10%–50%`), opt-in **Skip Repeated Onboarding Modal** (`skipOnboardingPrompt`, default OFF), and a strictly manual **Plugin Update** row (zero background checks; supports both clean `.git` fast-forward and hardened pure-Node `.tar.gz` updates, followed by a guarded credential-preserving restart).
+  - **Native-Style UI, Clean Advanced Settings & Manual Release Updater**: aligned with Antigravity Desktop's design language (flat hairline-divided account list with inline Gemini quota badges, outlined pill buttons, smooth sliding toggle switches, bundled offline **Google Sans** font, floating `View Usage` popovers, native `<dialog>` confirmations with zero layout shift, and native popover `ⓘ` tooltips), dedicated `25 req/min` settings rate-limit cooldown, **Low-Quota Alert Threshold** (`10%–50%`), opt-in **Skip Repeated Onboarding Modal** (`skipOnboardingPrompt`, default OFF), a collapsible **Relaunch Extra Arguments** (`relaunchArgs`) setting to pass custom CLI flags across restarts (e.g. `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1`; custom `.vbs` launchers must forward `WScript.Arguments`; redacted in logs, alerts, and MCP status), and a strictly manual **Plugin Update** row (zero background checks; supports both clean `.git` fast-forward and hardened pure-Node `.tar.gz` updates, followed by a guarded credential-preserving restart).
 
 ## Scope & Known Limitations
 
@@ -158,8 +158,8 @@ Runtime data is isolated from plugin source files under `~/.gemini/antigravity/s
 
 ## Repository Structure
 
-- `plugin.json` — Plugin manifest (`antigravity-account-switcher`, `0.8.5`)
-- `mcp_config.json` / `scripts/mcp-server.mjs` — Bundled zero-dependency stdio MCP server (`0.8.5`)
+- `plugin.json` — Plugin manifest (`antigravity-account-switcher`, `0.8.6`)
+- `mcp_config.json` / `scripts/mcp-server.mjs` — Bundled zero-dependency stdio MCP server (`0.8.6`)
 - `hooks.json` / `scripts/quota-hook.mjs` — Lightweight `PreInvocation` & `PostInvocation` hooks
 - `skills/switch-account/SKILL.md` — `/switch-account` agent workflow skill
 - `sidecars/switcher/main.mjs` — Sidecar HTTP server, `fs.watch` event-driven quota refresh, security gates & rate limits
@@ -174,13 +174,13 @@ Runtime data is isolated from plugin source files under `~/.gemini/antigravity/s
 - `sidecars/switcher/switcher-worker.mjs` — Detached switch, native sign-in & auto-resume worker (retains dormant in-place reload path)
 - `sidecars/switcher/updater.mjs` — Strictly manual GitHub Release checker & updater (git fast-forward + pure-Node USTAR/PAX tarball verifier with allowlisted redirects and atomic writes)
 - `sidecars/switcher/public/` — Auxiliary-pane UI (`index.html`, `app.js`, `styles.css`, and offline `fonts/GoogleSans-Latin.woff2` under `OFL-1.1`)
-- `sidecars/switcher/test/` — Isolated unit & integration test suites (`139` tests across `in-place-and-memory.test.mjs`, `switcher.test.mjs`, `mcp-and-hook.test.mjs`, and `updater-and-resume.test.mjs`)
+- `sidecars/switcher/test/` — Isolated unit & integration test suites (`172` tests across `in-place-and-memory.test.mjs`, `keyring-relaunch-and-hardening.test.mjs`, `mcp-and-hook.test.mjs`, `relaunch-args.test.mjs`, `switcher.test.mjs`, and `updater-and-resume.test.mjs`)
 - `CHANGELOG.md` / `CHANGELOG.zh-CN.md` — Bilingual release changelog
 
 ## Running Tests
 
 ```bash
-node --test sidecars/switcher/test/in-place-and-memory.test.mjs sidecars/switcher/test/switcher.test.mjs sidecars/switcher/test/mcp-and-hook.test.mjs sidecars/switcher/test/updater-and-resume.test.mjs
+node --test sidecars/switcher/test/*.test.mjs
 ```
 
 ```bash
