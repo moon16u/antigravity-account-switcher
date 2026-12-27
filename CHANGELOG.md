@@ -6,6 +6,31 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7] - 2026-12-27
+
+### Added
+
+- **Persistent inline Gemini quota display on every account row** (`sidecars/switcher/main.mjs`, `sidecars/switcher/public/app.js`):
+  - `POST /api/state` now includes a local projected `usageSnapshots` map (read purely from `quota-snapshots.json` with reset-time estimation; **zero extra LS RPCs** and **zero outbound calls**), so every snapshotted account shows its inline Gemini weekly / 5h remaining percentages immediately on panel open without hovering each row.
+  - On initial sidebar boot, only the currently active saved account performs a single silent live refresh (upgrading smoothly in place with zero flicker and never querying inactive accounts); clicking the top-right **Refresh** button forces a live refresh for the active account while deduplicating open usage popovers and upgrading in-flight boot requests safely.
+- **Live sidebar subscription to Sidecar quota updates (`POST /api/quota/events`)** (`sidecars/switcher/main.mjs`, `sidecars/switcher/public/app.js`):
+  - Added a `sidecar_sdk`-compatible hanging long-poll endpoint (`POST /api/quota/events`, guarded by `X-Sidecar-Token` and a dedicated `120/min` rate limiter, strictly **zero LS RPCs** and **zero outbound calls**) backed by a per-instance `quotaEventEpoch` + monotonic `quotaEventVersion`.
+  - Whenever background `PostInvocation` monitoring, live usage queries, settings updates, account capture/removal, or external processes (such as MCP `get_quota`) update `quota-snapshots.json` (detected via symlink-safe `O_NOFOLLOW` `sha256` hashing with automatic `fs.watch` error recovery), open sidebars receive the updated local projections immediately and patch inline summaries and open popovers in place without full re-renders or focus loss.
+  - Automatically pauses when the sidebar is hidden (`visibilitychange`) or switching, resumes and catches up when visible again, handles Sidecar restarts via `quotaEventEpoch` reset, prevents delayed lower-version `/api/state` responses from overwriting newer pushed snapshots, and releases all waiters cleanly on shutdown.
+
+### Fixed
+
+- **Three-layer defense against stale post-sleep `language_server` cache causing false low-quota alerts and unwanted switches** (`sidecars/switcher/quota-snapshots.mjs`, `sidecars/switcher/main.mjs`, `sidecars/switcher/quota-guard.mjs`, `scripts/quota-hook.mjs`):
+  - **Expired-bucket auto-revalidation (`quota-snapshots.mjs`)**: detects buckets whose `resetTime <= now` with `remainingFraction < 1` (`hasExpiredQuotaBucket`), automatically revalidates with `forceRefresh: true` (`5000ms` timeout vs `2500ms` cached reads), isolates forced vs unforced in-flight dedupe with sequence & generation guards, applies a `30s` clock-skew cooldown only when a forced response remains expired, and refuses to cache, persist, or return expired data if revalidation fails.
+  - **Unified Confirm-Before-Alert & post-sleep wake refresh (`main.mjs`)**: routes both `hook_trigger` / settings refreshes and `/api/accounts/usage` active-account reads through one confirmed commit pipeline (`executeConfirmedQuotaRefresh`). Detects sleep / long-idle boundaries (`>= 30m` wall gap, `>= 60s` wall-vs-monotonic clock drift, or negative wall-clock rollback) and mid-request sleep, revalidates triggered alerts before committing either `quota-alert.json` or `quota-snapshots.json` (deferring snapshot persistence and evicting rejected malformed/empty forced responses), aborts cleanly if an account is removed or switched mid-flight, and falls back gracefully on transient blips during continuous same-window activity so real low quota is never missed.
+  - **Reset-time & rollback guard in `PreInvocation` hook (`quota-guard.mjs`, `scripts/quota-hook.mjs`)**: persists `weeklyResetTime`, `fiveHourResetTime`, `hardBuckets`, and `softBuckets` in `quota-alert.json` (backwards-compatible with legacy snapshots). The zero-dependency hook rejects future-dated snapshots after clock rollbacks, filters out expired buckets at read time, smoothly downgrades `hard → soft` if only the `hard` bucket reset, and clears deduplication state once all triggered buckets have reset.
+  - Switched Sidecar API sliding-window rate limiters to monotonic time so wall-clock rollbacks cannot stall requests.
+
+### Tests & CI
+
+- Added `sidecars/switcher/test/quota-freshness.test.mjs` (25 tests), `sidecars/switcher/test/ui-persistent-usage.test.mjs` (13 tests), and `sidecars/switcher/test/quota-events.test.mjs` (17 tests), registered all three in `.github/workflows/ci.yml`, and hardened Darwin `ps` test fixture PIDs in `in-place-and-memory.test.mjs` against low-PID container collisions.
+- Expanded isolated test suite from 172 to **227 tests** (all passing on WSL2 standard & `--use-env-proxy` runs and native Windows Node.js).
+
 ## [0.8.6] - 2026-12-27
 
 ### Added

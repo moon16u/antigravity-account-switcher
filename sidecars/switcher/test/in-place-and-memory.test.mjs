@@ -534,15 +534,15 @@ test('Linux proc scan walks orphan sidecar and language server descendants once'
 test('Darwin process scans recognize scoped language servers with spaces in the path', () => {
   const appServer = '/Users/Jane Doe/Applications/Antigravity.app/Contents/Resources/bin/language_server';
   const processes = [
-    [10, 1, 100, '/Antigravity.app/Contents/MacOS/Antigravity'],
-    [11, 10, 40, appServer + ' --fixture'],
-    [12, 11, 5, 'child'],
-    [13, 1, 800, 'less ' + appServer],
-    [14, 1, 800, '/usr/bin/less ' + appServer],
-    [15, 1, 800, '/opt/other-editor/bin/language_server --fixture'],
-    [16, 1, 30, '/Users/Jane Doe/.antigravity-server/bin/stable/language_server'],
-    [17, 1, 800, '/Users/Jane Doe/.antigravity-server/bin/language_server-helper'],
-    [18, 1, 800, '/usr/bin/less --file=' + appServer],
+    [50010, 1, 100, '/Antigravity.app/Contents/MacOS/Antigravity'],
+    [50011, 50010, 40, appServer + ' --fixture'],
+    [50012, 50011, 5, 'child'],
+    [50013, 1, 800, 'less ' + appServer],
+    [50014, 1, 800, '/usr/bin/less ' + appServer],
+    [50015, 1, 800, '/opt/other-editor/bin/language_server --fixture'],
+    [50016, 1, 30, '/Users/Jane Doe/.antigravity-server/bin/stable/language_server'],
+    [50017, 1, 800, '/Users/Jane Doe/.antigravity-server/bin/language_server-helper'],
+    [50018, 1, 800, '/usr/bin/less --file=' + appServer],
   ];
   const result = parseDarwinPsMemory(processes.map((entry) => entry.join(' ')).join('\n'));
   assert.deepEqual(result, { serverKb: 75, appKb: 100, totalKb: 175, processCount: 4 });
@@ -552,7 +552,7 @@ test('Darwin process scans recognize scoped language servers with spaces in the 
       assert.deepEqual(args, ['-ww', '-eo', 'pid=,args=']);
       return processes.map(([pid, , , command]) => pid + ' ' + command).join('\n');
     },
-  }), { guiPids: [10], lsPids: [11, 16] });
+  }), { guiPids: [50010], lsPids: [50011, 50016] });
 });
 
 test('WSL memory accounts for Windows language_server.exe as well as Linux servers', async (t) => {

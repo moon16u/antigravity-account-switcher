@@ -6,6 +6,31 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.7] - 2026-12-27
+
+### 新增
+
+- **侧栏账号行常驻显示 Gemini 余量摘要**（`sidecars/switcher/main.mjs`、`sidecars/switcher/public/app.js`）：
+  - `POST /api/state` 直接附带基于本地 `quota-snapshots.json` 推算的 `usageSnapshots`（**零额外 LS RPC、零远端请求**），打开侧栏即可在每张账号卡底部直接看到全部已有快照账号的 Gemini 周 / 5 小时余量，无需逐一鼠标悬停。
+  - 侧栏首次加载时仅对当前活跃账号静默补拉一次实时额度（原地无闪烁更新，绝不查询非活跃账号）；点击右上角「刷新」按钮会同步强刷当前活跃账号，自动与已展开的用量浮层去重，并可在首屏普通请求仍在途时无缝升级为强刷。
+- **常开侧栏自动订阅 Sidecar 最新额度推送（`POST /api/quota/events`）**（`sidecars/switcher/main.mjs`、`sidecars/switcher/public/app.js`）：
+  - 新增兼容 `sidecar_sdk` 的挂起式长轮询端点 `POST /api/quota/events`（受 `X-Sidecar-Token` 与独立 `120 次/分` 限流保护，**严格 0 LS RPC、0 远端请求**），内置实例标识 `quotaEventEpoch` 与单调递增 `quotaEventVersion`。
+  - 每当后台 `PostInvocation` 对话守护、实时用量查询、设置保存、保存/移除账号，或外部进程（如 MCP `get_quota`）更新 `quota-snapshots.json`（经防符号链接 `O_NOFOLLOW` + `sha256` 内容指纹识别，且支持 `fs.watch` 报错自动退避重建与本地哈希兜底）时，常开侧栏毫秒级收到最新本地投影，仅局部刷新行内摘要与已打开浮层，不整页重绘、不抢夺抽屉或输入框焦点。
+  - 侧栏隐藏（`visibilitychange`）或切号中自动暂停并中止在途请求，切回可见自动续上；Sidecar 重启时凭 `quotaEventEpoch` 自动重置游标，同实例慢速低版本 `/api/state` 回包不会覆盖已收到的新推送，服务退出时立即释放所有等待连接。
+
+### 修复
+
+- **三层防线彻底修复跨休眠 / 过期 `language_server` 缓存导致的假低额度预警与误切号**（`sidecars/switcher/quota-snapshots.mjs`、`sidecars/switcher/main.mjs`、`sidecars/switcher/quota-guard.mjs`、`scripts/quota-hook.mjs`）：
+  - **过期配额桶自动穿透（`quota-snapshots.mjs`）**：自动识别 `resetTime <= now` 且仍有消耗（`remainingFraction < 1`）的过期桶（`hasExpiredQuotaBucket`），自动补发 `forceRefresh: true` 复核（强刷超时放宽至 `5000ms`，普通本地缓存读维持 `2500ms`）；分离强制/非强制并发去重并加入请求序号与代际校验，仅在强刷仍返回过期桶时启用 `30 秒` 时钟偏移冷却，复核失败绝不缓存、落盘或返回过期数据。
+  - **统一预警前复核（Confirm-Before-Alert）与跨休眠首刷（`main.mjs`）**：将 `hook_trigger`、高级设置保存与 `/api/accounts/usage` 活跃号读取统一收口至 `executeConfirmedQuotaRefresh`。检测跨休眠 / 长静默（墙钟间隔 `≥ 30 分钟`、墙钟相对单调钟漂移 `≥ 60 秒` 或墙钟回拨）及请求中跨休眠；命中低额度预警前自动强刷复核，复核通过前暂缓落盘快照、异常空桶响应立即驱逐缓存；复核期间删号/切号即时中止绝不回写旧号告警；高风险可疑数据复核失败直接跳过不续命，连续正常活跃且窗口未过期时遇偶发网络抖动则保留同窗口预警不漏报。
+  - **Hook 终审重置时间与时钟回拨护栏（`quota-guard.mjs`、`scripts/quota-hook.mjs`）**：`quota-alert.json` 同步记录 `weeklyResetTime`、`fiveHourResetTime`、`hardBuckets` 与 `softBuckets`（完全兼容旧快照）。零依赖 `PreInvocation` Hook 拦截时钟回拨后的未来时间戳告警，读取时实时剔除已过重置点的触发桶，双桶混级时若仅 `hard` 桶到期则平滑降级保留 `soft` 提醒，全部恢复后自动静默并清理去重状态。
+  - Sidecar API 滑动窗口限流器改用单调时钟，避免系统时钟回拨锁死接口。
+
+### 测试与 CI
+
+- 新增 `sidecars/switcher/test/quota-freshness.test.mjs`（25 项）、`sidecars/switcher/test/ui-persistent-usage.test.mjs`（13 项）与 `sidecars/switcher/test/quota-events.test.mjs`（17 项），并全部纳入 `.github/workflows/ci.yml` 必跑清单；调高 `in-place-and-memory.test.mjs` 中 Darwin `ps` 测试夹具 PID，避免低 PID 容器环境冲突。
+- 全隔离回归测试由 172 项扩充至 **227 项**（WSL2 常规 / `--use-env-proxy` 双模式及 Windows 原生 Node.js 均全绿）。
+
 ## [0.8.6] - 2026-12-27
 
 ### 新增

@@ -74,8 +74,11 @@ jobs:
             'in-place-and-memory.test.mjs',
             'keyring-relaunch-and-hardening.test.mjs',
             'mcp-and-hook.test.mjs',
+            'quota-events.test.mjs',
+            'quota-freshness.test.mjs',
             'relaunch-args.test.mjs',
             'switcher.test.mjs',
+            'ui-persistent-usage.test.mjs',
             'updater-and-resume.test.mjs',
           ];
           for (const name of required) {
@@ -107,8 +110,11 @@ jobs:
             'in-place-and-memory.test.mjs',
             'keyring-relaunch-and-hardening.test.mjs',
             'mcp-and-hook.test.mjs',
+            'quota-events.test.mjs',
+            'quota-freshness.test.mjs',
             'relaunch-args.test.mjs',
             'switcher.test.mjs',
+            'ui-persistent-usage.test.mjs',
             'updater-and-resume.test.mjs',
           ];
           for (const name of required) {

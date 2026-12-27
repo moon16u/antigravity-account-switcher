@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 // invocation and must start in well under 15ms with no resident memory.
 const MAX_JSON_BYTES = 64 * 1024;
 const SNAPSHOT_STALE_MS = 15 * 60 * 1000;
+const SNAPSHOT_FUTURE_SKEW_MS = 5_000;
 const DEFAULT_TRIGGER_MIN_INTERVAL_MS = 60_000;
 const MAX_STATE_CONVERSATIONS = 50;
 const CONVERSATION_ID_RE = /^[A-Za-z0-9_.:-]{4,128}$/;
@@ -272,7 +273,7 @@ function handlePostInvocation(input, env, { nowMs, triggerMinIntervalMs }) {
       ? triggerMinIntervalMs
       : DEFAULT_TRIGGER_MIN_INTERVAL_MS;
 
-  if (Number.isFinite(requestedMs) && nowMs - requestedMs < minIntervalMs) {
+  if (Number.isFinite(requestedMs) && nowMs >= requestedMs && nowMs - requestedMs < minIntervalMs) {
     return POST_INVOCATION_RESPONSE;
   }
 
@@ -285,6 +286,18 @@ function handlePostInvocation(input, env, { nowMs, triggerMinIntervalMs }) {
   });
   // PostInvocation never injects steps and never performs network/LS RPC calls.
   return POST_INVOCATION_RESPONSE;
+}
+
+function isBucketResetExpired(snapshot, bucketId, nowMs) {
+  const raw =
+    bucketId === 'gemini-5h'
+      ? snapshot?.fiveHourResetTime
+      : bucketId === 'gemini-weekly'
+        ? snapshot?.weeklyResetTime
+        : '';
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  const resetMs = Date.parse(raw);
+  return Number.isFinite(resetMs) && resetMs <= nowMs;
 }
 
 function handlePreInvocation(input, env, { nowMs }) {
@@ -309,20 +322,67 @@ function handlePreInvocation(input, env, { nowMs }) {
   const injectSteps = [];
   const snapshot = settings.alertEnabled ? readSafeJson(snapshotPath) : null;
   const updatedMs = snapshot ? Date.parse(String(snapshot.updatedAt || '')) : NaN;
-  const quotaFresh = snapshot?.v === 1 && Number.isFinite(updatedMs) && nowMs - updatedMs <= SNAPSHOT_STALE_MS;
+  const ageMs = Number.isFinite(updatedMs) ? nowMs - updatedMs : NaN;
+  const quotaFresh =
+    snapshot?.v === 1 &&
+    Number.isFinite(ageMs) &&
+    ageMs >= -SNAPSHOT_FUTURE_SKEW_MS &&
+    ageMs <= SNAPSHOT_STALE_MS;
   if (settings.alertEnabled && quotaFresh) {
-    const level = normalizeAlertLevel(snapshot);
-    if (!snapshot.triggered || level === 'ok') {
+    const rawLevel = normalizeAlertLevel(snapshot);
+    const hasSplitBuckets = Array.isArray(snapshot.hardBuckets) || Array.isArray(snapshot.softBuckets);
+    let effectiveLevel = rawLevel;
+    let effectiveTriggeredBuckets = [];
+    let hasActiveTriggeredBuckets = false;
+
+    if (hasSplitBuckets) {
+      const rawHard = Array.isArray(snapshot.hardBuckets)
+        ? snapshot.hardBuckets.filter((b) => typeof b === 'string')
+        : [];
+      const rawSoft = Array.isArray(snapshot.softBuckets)
+        ? snapshot.softBuckets.filter((b) => typeof b === 'string')
+        : [];
+      const activeHard = rawHard.filter((b) => !isBucketResetExpired(snapshot, b, nowMs));
+      const activeSoft = rawSoft.filter((b) => !isBucketResetExpired(snapshot, b, nowMs));
+      if (activeHard.length > 0) {
+        effectiveLevel = 'hard';
+        effectiveTriggeredBuckets = activeHard;
+        hasActiveTriggeredBuckets = true;
+      } else if (activeSoft.length > 0) {
+        effectiveLevel = 'soft';
+        effectiveTriggeredBuckets = activeSoft;
+        hasActiveTriggeredBuckets = true;
+      } else {
+        effectiveLevel = 'ok';
+        effectiveTriggeredBuckets = [];
+        hasActiveTriggeredBuckets = false;
+      }
+    } else {
+      const rawTriggeredBuckets = Array.isArray(snapshot.triggeredBuckets)
+        ? snapshot.triggeredBuckets.filter((b) => typeof b === 'string')
+        : [];
+      effectiveTriggeredBuckets = rawTriggeredBuckets.filter(
+        (b) => !isBucketResetExpired(snapshot, b, nowMs)
+      );
+      hasActiveTriggeredBuckets =
+        rawTriggeredBuckets.length > 0 ? effectiveTriggeredBuckets.length > 0 : true;
+      if (!hasActiveTriggeredBuckets) {
+        effectiveLevel = 'ok';
+      }
+    }
+
+    if (!snapshot.triggered || effectiveLevel === 'ok' || !hasActiveTriggeredBuckets) {
       if (cid && conversations[cid]?.sig) { delete conversations[cid].sig; mutated = true; delete conversations[cid]; }
     } else {
-
-  const triggeredIds = Array.isArray(snapshot.triggeredBuckets)
-    ? [...snapshot.triggeredBuckets].filter((b) => typeof b === 'string').sort().join(',')
-    : '';
-  const acctKey = String(snapshot.activeAccountId || snapshot.activeMaskedEmail || 'active');
-  // Level is part of the signature so a conversation alerted at 'soft' alerts
-  // again when it later drops to 'hard', while same-level duplicates stay quiet.
-  const sig = `${acctKey}|${level}|${triggeredIds}|${settings.autoSwitchEnabled ? 1 : 0}|${settings.autoResumeEnabled ? 1 : 0}`;
+      const effectiveSnapshot =
+        effectiveTriggeredBuckets.length > 0
+          ? { ...snapshot, level: effectiveLevel, triggeredBuckets: effectiveTriggeredBuckets }
+          : { ...snapshot, level: effectiveLevel };
+      const triggeredIds = [...effectiveTriggeredBuckets].sort().join(',');
+      const acctKey = String(snapshot.activeAccountId || snapshot.activeMaskedEmail || 'active');
+      // Level is part of the signature so a conversation alerted at 'soft' alerts
+      // again when it later drops to 'hard', while same-level duplicates stay quiet.
+      const sig = `${acctKey}|${effectiveLevel}|${triggeredIds}|${settings.autoSwitchEnabled ? 1 : 0}|${settings.autoResumeEnabled ? 1 : 0}`;
 
       if (!cid || conversations[cid]?.sig !== sig) {
         if (cid) { conversations[cid] = { ...conversations[cid], sig, alertedAt: new Date(nowMs).toISOString() }; mutated = true; }
@@ -332,7 +392,7 @@ function handlePreInvocation(input, env, { nowMs }) {
         // whenever a protobuf map has scalar string values.
         injectSteps.push({
           systemMessage: {
-            systemMessage: formatAlertMessage(snapshot, settings, cid, level),
+            systemMessage: formatAlertMessage(effectiveSnapshot, settings, cid, effectiveLevel),
           },
         });
       }

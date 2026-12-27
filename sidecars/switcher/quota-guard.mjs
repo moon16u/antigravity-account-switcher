@@ -55,6 +55,12 @@ function sanitizeText(val, maxLen = 120) {
     .slice(0, maxLen);
 }
 
+function sanitizeResetTime(val) {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  return trimmed && Number.isFinite(Date.parse(trimmed)) ? trimmed : '';
+}
+
 export function normalizeGuardSettings(raw, base = DEFAULT_GUARD_SETTINGS, { strictRelaunchArgs = false } = {}) {
   const fallback = base && typeof base === 'object' && !Array.isArray(base) ? base : {};
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -154,7 +160,18 @@ export function extractGeminiBuckets(summary) {
   return { weeklyBucket, fiveHourBucket };
 }
 
-export function evaluateQuotaAlert(summary, settings = DEFAULT_GUARD_SETTINGS, { sessionThresholds = null } = {}) {
+function isExpiredBucketAt(fraction, resetTime, nowMs) {
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) return false;
+  if (fraction === null || fraction >= 1 || !resetTime) return false;
+  const resetMs = Date.parse(resetTime);
+  return Number.isFinite(resetMs) && resetMs <= nowMs;
+}
+
+export function evaluateQuotaAlert(
+  summary,
+  settings = DEFAULT_GUARD_SETTINGS,
+  { sessionThresholds = null, nowMs = null } = {}
+) {
   const cfg = normalizeGuardSettings(settings, DEFAULT_GUARD_SETTINGS);
   const { weeklyBucket, fiveHourBucket } = extractGeminiBuckets(summary);
 
@@ -169,16 +186,19 @@ export function evaluateQuotaAlert(summary, settings = DEFAULT_GUARD_SETTINGS, {
     Number.isFinite(fiveHourBucket.remainingFraction)
       ? Math.min(1, Math.max(0, fiveHourBucket.remainingFraction))
       : null;
+  const weeklyResetTime = weeklyBucket && !weeklyBucket.disabled ? sanitizeResetTime(weeklyBucket.resetTime) : '';
+  const fiveHourResetTime = fiveHourBucket && !fiveHourBucket.disabled ? sanitizeResetTime(fiveHourBucket.resetTime) : '';
 
   const hardFloor = sessionThresholds?.hardFloor ?? cfg.thresholdPercent;
   const softThreshold = sessionThresholds?.softThreshold ?? cfg.thresholdPercent;
   const hardBuckets = [];
   const softBuckets = [];
-  for (const [bucketId, watched, fraction] of [
-    ['gemini-weekly', cfg.watchWeekly, weeklyFraction],
-    ['gemini-5h', cfg.watch5h, fiveHourFraction],
+  for (const [bucketId, watched, fraction, resetTime] of [
+    ['gemini-weekly', cfg.watchWeekly, weeklyFraction, weeklyResetTime],
+    ['gemini-5h', cfg.watch5h, fiveHourFraction, fiveHourResetTime],
   ]) {
     if (!watched || fraction === null) continue;
+    if (isExpiredBucketAt(fraction, resetTime, nowMs)) continue;
     if (fraction <= hardFloor / 100 + 1e-9) hardBuckets.push(bucketId);
     else if (softThreshold > hardFloor && fraction <= softThreshold / 100 + 1e-9) softBuckets.push(bucketId);
   }
@@ -189,8 +209,12 @@ export function evaluateQuotaAlert(summary, settings = DEFAULT_GUARD_SETTINGS, {
     triggered: level !== 'ok',
     level,
     triggeredBuckets,
+    hardBuckets,
+    softBuckets,
     weeklyPercent: roundPercent(weeklyFraction),
     fiveHourPercent: roundPercent(fiveHourFraction),
+    weeklyResetTime,
+    fiveHourResetTime,
     thresholdPercent: cfg.thresholdPercent,
     softThresholdPercent: softThreshold,
     hardFloorPercent: hardFloor,
@@ -285,11 +309,29 @@ function sanitizeCandidateSnapshot(cand) {
 
 function normalizeAlertSnapshot(snapshot) {
   const { relaunchArgs: _omittedRelaunchArgs, ...settings } = normalizeGuardSettings(snapshot.settings);
-  const triggeredBuckets = Array.isArray(snapshot.triggeredBuckets)
-    ? snapshot.triggeredBuckets.filter((b) => b === 'gemini-weekly' || b === 'gemini-5h')
+  const validBucket = (b) => b === 'gemini-weekly' || b === 'gemini-5h';
+  const uniqueBuckets = (arr) => Array.from(new Set(arr.filter(validBucket)));
+  const rawTriggered = Array.isArray(snapshot.triggeredBuckets) ? uniqueBuckets(snapshot.triggeredBuckets) : [];
+  const hasExplicitSplit = Array.isArray(snapshot.hardBuckets) || Array.isArray(snapshot.softBuckets);
+  let hardBuckets = Array.isArray(snapshot.hardBuckets) ? uniqueBuckets(snapshot.hardBuckets) : [];
+  let softBuckets = Array.isArray(snapshot.softBuckets)
+    ? uniqueBuckets(snapshot.softBuckets).filter((b) => !hardBuckets.includes(b))
     : [];
+  if (!hasExplicitSplit && snapshot.triggered && rawTriggered.length) {
+    if (snapshot.level === 'soft') softBuckets = [...rawTriggered];
+    else hardBuckets = [...rawTriggered];
+  }
+  const triggeredBuckets = hasExplicitSplit
+    ? (hardBuckets.length ? hardBuckets : softBuckets)
+    : rawTriggered;
   const triggered = Boolean(snapshot.triggered && triggeredBuckets.length);
-  const level = triggered ? (snapshot.level === 'soft' ? 'soft' : 'hard') : 'ok';
+  const level = triggered
+    ? (hardBuckets.length ? 'hard' : (softBuckets.length ? 'soft' : (snapshot.level === 'soft' ? 'soft' : 'hard')))
+    : 'ok';
+  if (!triggered) {
+    hardBuckets = [];
+    softBuckets = [];
+  }
   const thresholdPercent = clampInt(snapshot.thresholdPercent, 1, 50, settings.thresholdPercent);
   const hardFloorPercent = clampInt(snapshot.hardFloorPercent, 1, 50, thresholdPercent);
   return {
@@ -301,8 +343,12 @@ function normalizeAlertSnapshot(snapshot) {
     triggered,
     level,
     triggeredBuckets,
+    hardBuckets,
+    softBuckets,
     weeklyPercent: Number.isFinite(snapshot.weeklyPercent) ? snapshot.weeklyPercent : null,
     fiveHourPercent: Number.isFinite(snapshot.fiveHourPercent) ? snapshot.fiveHourPercent : null,
+    weeklyResetTime: sanitizeResetTime(snapshot.weeklyResetTime),
+    fiveHourResetTime: sanitizeResetTime(snapshot.fiveHourResetTime),
     thresholdPercent,
     softThresholdPercent: clampInt(snapshot.softThresholdPercent, hardFloorPercent, 65, Math.max(hardFloorPercent, thresholdPercent)),
     hardFloorPercent,
@@ -334,7 +380,8 @@ export function writeQuotaRefreshTrigger(paths, {
   event = 'PostInvocation', conversationId = '', minIntervalMs = 60_000, nowMs = Date.now(),
 } = {}) {
   const previous = readQuotaRefreshTrigger(paths);
-  if (previous && nowMs - Date.parse(previous.requestedAt) < minIntervalMs) {
+  const previousMs = previous ? Date.parse(previous.requestedAt) : NaN;
+  if (Number.isFinite(previousMs) && nowMs >= previousMs && nowMs - previousMs < minIntervalMs) {
     return { written: false, throttled: true };
   }
   const trigger = {

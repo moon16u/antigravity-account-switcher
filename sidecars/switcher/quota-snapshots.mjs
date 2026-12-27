@@ -11,6 +11,26 @@ import {
 export const STALE_SNAPSHOT_MS = 24 * 60 * 60 * 1000;
 const MAX_SNAPSHOT_BYTES = 256 * 1024;
 
+export function hasExpiredQuotaBucket(summary, nowMs = Date.now()) {
+  const currentMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const groups = Array.isArray(summary?.groups) ? summary.groups : [];
+  for (const group of groups) {
+    if (!group || typeof group !== 'object') continue;
+    const buckets = Array.isArray(group.buckets) ? group.buckets : [];
+    for (const bucket of buckets) {
+      if (!bucket || typeof bucket !== 'object' || bucket.disabled) continue;
+      if (typeof bucket.remainingFraction !== 'number' || !Number.isFinite(bucket.remainingFraction)) continue;
+      if (bucket.remainingFraction >= 1) continue;
+      if (typeof bucket.resetTime !== 'string' || !bucket.resetTime.trim()) continue;
+      const resetMs = Date.parse(bucket.resetTime);
+      if (Number.isFinite(resetMs) && resetMs <= currentMs) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function sanitizeText(value, maxLen = 160) {
   if (typeof value !== 'string') return '';
   return value
@@ -181,14 +201,21 @@ export function projectQuotaSummary(record, { nowMs = Date.now() } = {}) {
 }
 
 export function createQuotaService({
-  paths, env = process.env, callLsRpcFn = callLsRpc, cacheTtlMs = 30_000, nowFn = () => Date.now(),
+  paths,
+  env = process.env,
+  callLsRpcFn = callLsRpc,
+  cacheTtlMs = 30_000,
+  nowFn = () => Date.now(),
+  expiredRevalidateCooldownMs = 30_000,
 }) {
   let activeCache = null;
+  let cacheGeneration = 0;
 
   async function requestSummary(forceRefresh) {
     try {
       const raw = await callLsRpcFn(env, 'RetrieveUserQuotaSummary', {
-        timeoutMs: 2500, body: forceRefresh ? { forceRefresh: true } : {},
+        timeoutMs: forceRefresh ? 5000 : 2500,
+        body: forceRefresh ? { forceRefresh: true } : {},
       });
       const summary = normalizeQuotaSummary(raw);
       return summary?.groups.length ? summary : null;
@@ -197,39 +224,264 @@ export function createQuotaService({
     }
   }
 
-  async function fetchActiveQuota({ accountId = '', tierName = '', syncSource = 'manual', forceRefresh = false } = {}) {
+  function commitQuotaSnapshot({ accountId = '', tierName = '', summary, syncSource = 'manual' } = {}) {
+    if (typeof accountId !== 'string' || !UUID_RE.test(accountId) || !summary?.groups?.length) {
+      return null;
+    }
+    if (
+      activeCache &&
+      activeCache.accountId === accountId &&
+      activeCache.persistedSummary === summary &&
+      activeCache.persistedTier === tierName
+    ) {
+      return null;
+    }
+    const record = upsertQuotaSnapshot(paths, {
+      accountId,
+      tierName,
+      summary,
+      syncSource,
+      capturedAt: summary.fetchedAt,
+    });
+    if (activeCache && activeCache.accountId === accountId && activeCache.summary === summary) {
+      activeCache.persistedSummary = summary;
+      activeCache.persistedTier = tierName;
+    }
+    return record;
+  }
+
+  function evictSummary(summary) {
+    if (activeCache && summary && activeCache.summary === summary) {
+      activeCache.summary = null;
+      activeCache.cachedAt = 0;
+    }
+  }
+
+  async function fetchActiveQuotaDetailed({
+    accountId = '',
+    tierName = '',
+    syncSource = 'manual',
+    forceRefresh = false,
+    persistSnapshot = true,
+  } = {}) {
     if (activeCache?.accountId !== accountId) {
-      activeCache = { accountId, summary: null, cachedAt: 0, activeInFlight: null };
+      cacheGeneration += 1;
+      activeCache = {
+        accountId,
+        summary: null,
+        cachedAt: 0,
+        activeInFlight: null,
+        inFlightForce: false,
+        requestSeq: 0,
+        latestCachedSeq: 0,
+        lastExpiredRevalidateAt: -Infinity,
+        lastExpiredRevalidateOk: false,
+        persistedSummary: null,
+        persistedTier: undefined,
+      };
     }
     const cache = activeCache;
-    let summary = cache.summary;
-    if (forceRefresh || !summary || nowFn() - cache.cachedAt >= cacheTtlMs) {
-      if (!cache.activeInFlight) {
-        cache.activeInFlight = requestSummary(forceRefresh)
-          .then((result) => {
-            if (result) {
-              cache.summary = result;
-              cache.cachedAt = nowFn();
-            }
-            return result;
-          })
-          .finally(() => {
-            cache.activeInFlight = null;
-          });
+    const startGen = cacheGeneration;
+    const now = nowFn();
+    const cacheInvalid =
+      forceRefresh ||
+      !cache.summary ||
+      now < cache.cachedAt ||
+      now - cache.cachedAt >= cacheTtlMs ||
+      hasExpiredQuotaBucket(cache.summary, now);
+
+    if (!cacheInvalid) {
+      const summary = cache.summary;
+      if (persistSnapshot) {
+        commitQuotaSnapshot({ accountId, tierName, summary, syncSource });
       }
-      summary = await cache.activeInFlight;
+      return {
+        status: 'ok',
+        usage: summary,
+        tierName,
+        source: 'live',
+        capturedAt: summary.fetchedAt,
+        wasForced: false,
+        stillExpired: false,
+        fromCache: true,
+      };
     }
 
-    // A switch or removal can invalidate this request while the RPC is in flight.
-    if (!summary || cache !== activeCache) return null;
-    // Each fresh RPC produces a new summary, even for refreshes in the same millisecond.
-    if (typeof accountId === 'string' && UUID_RE.test(accountId) &&
-        (cache.persistedSummary !== summary || cache.persistedTier !== tierName)) {
-      upsertQuotaSnapshot(paths, { accountId, tierName, summary, syncSource, capturedAt: summary.fetchedAt });
-      cache.persistedSummary = summary;
-      cache.persistedTier = tierName;
+    let inFlight = cache.activeInFlight;
+    if (!inFlight || (forceRefresh && !cache.inFlightForce)) {
+      const seq = ++cache.requestSeq;
+      const reqPromise = requestSummary(forceRefresh)
+        .then(async (result) => {
+          if (cache !== activeCache || startGen !== cacheGeneration) {
+            return { status: 'invalidated', summary: null, wasForced: Boolean(forceRefresh), stillExpired: false, seq };
+          }
+          if (seq < cache.latestCachedSeq) {
+            return { status: 'superseded', summary: null, wasForced: Boolean(forceRefresh), stillExpired: false, seq };
+          }
+          if (!result) {
+            return { status: 'failed', summary: null, wasForced: Boolean(forceRefresh), stillExpired: false, seq };
+          }
+
+          let finalSummary = result;
+          let wasForced = Boolean(forceRefresh);
+
+          if (!forceRefresh && hasExpiredQuotaBucket(result, nowFn())) {
+            if (cache.activeInFlight && cache.activeInFlight !== reqPromise && cache.inFlightForce) {
+              const coalesced = await cache.activeInFlight;
+              if (cache !== activeCache || startGen !== cacheGeneration) {
+                return { status: 'invalidated', summary: null, wasForced: true, stillExpired: false, seq };
+              }
+              return coalesced;
+            }
+            const revalNow = nowFn();
+            const inCooldown =
+              Number.isFinite(cache.lastExpiredRevalidateAt) &&
+              revalNow >= cache.lastExpiredRevalidateAt &&
+              revalNow - cache.lastExpiredRevalidateAt < expiredRevalidateCooldownMs;
+            if (inCooldown) {
+              if (!cache.lastExpiredRevalidateOk) {
+                return { status: 'failed', summary: null, wasForced: false, stillExpired: true, seq };
+              }
+              if (seq < cache.latestCachedSeq) {
+                return { status: 'superseded', summary: null, wasForced: false, stillExpired: true, seq };
+              }
+              cache.summary = result;
+              cache.cachedAt = revalNow;
+              cache.latestCachedSeq = seq;
+              return { status: 'ok', summary: result, wasForced: false, stillExpired: true, seq };
+            }
+            cache.lastExpiredRevalidateAt = revalNow;
+            if (cache.activeInFlight === reqPromise) {
+              cache.inFlightForce = true;
+            }
+            wasForced = true;
+            const fresh = await requestSummary(true);
+            if (cache !== activeCache || startGen !== cacheGeneration) {
+              return { status: 'invalidated', summary: null, wasForced: true, stillExpired: false, seq };
+            }
+            if (seq < cache.latestCachedSeq) {
+              return { status: 'superseded', summary: null, wasForced: true, stillExpired: false, seq };
+            }
+            if (!fresh) {
+              cache.lastExpiredRevalidateOk = false;
+              return { status: 'failed', summary: null, wasForced: true, stillExpired: true, seq };
+            }
+            finalSummary = fresh;
+          }
+
+          if (cache !== activeCache || startGen !== cacheGeneration) {
+            return { status: 'invalidated', summary: null, wasForced, stillExpired: false, seq };
+          }
+          if (seq < cache.latestCachedSeq) {
+            return { status: 'superseded', summary: null, wasForced, stillExpired: false, seq };
+          }
+
+          const doneNow = nowFn();
+          const stillExpired = hasExpiredQuotaBucket(finalSummary, doneNow);
+          if (wasForced) {
+            if (stillExpired) {
+              cache.lastExpiredRevalidateAt = doneNow;
+              cache.lastExpiredRevalidateOk = true;
+            } else {
+              cache.lastExpiredRevalidateAt = -Infinity;
+              cache.lastExpiredRevalidateOk = false;
+            }
+          }
+          cache.summary = finalSummary;
+          cache.cachedAt = doneNow;
+          cache.latestCachedSeq = seq;
+          return { status: 'ok', summary: finalSummary, wasForced, stillExpired, seq };
+        })
+        .finally(() => {
+          if (cache.activeInFlight === reqPromise) {
+            cache.activeInFlight = null;
+            cache.inFlightForce = false;
+          }
+        });
+      cache.activeInFlight = reqPromise;
+      cache.inFlightForce = Boolean(forceRefresh);
+      inFlight = reqPromise;
     }
-    return { usage: summary, tierName, source: 'live', capturedAt: summary.fetchedAt };
+
+    const outcome = await inFlight;
+    if (cache !== activeCache || startGen !== cacheGeneration) {
+      return {
+        status: 'invalidated',
+        usage: null,
+        tierName,
+        source: 'live',
+        capturedAt: '',
+        wasForced: Boolean(outcome?.wasForced),
+        stillExpired: Boolean(outcome?.stillExpired),
+        fromCache: false,
+      };
+    }
+    if (!outcome || outcome.status !== 'ok' || !outcome.summary) {
+      return {
+        status: outcome?.status || 'failed',
+        usage: null,
+        tierName,
+        source: 'live',
+        capturedAt: '',
+        wasForced: Boolean(outcome?.wasForced),
+        stillExpired: Boolean(outcome?.stillExpired),
+        fromCache: false,
+      };
+    }
+    if (outcome.seq < cache.latestCachedSeq || outcome.summary !== cache.summary) {
+      return {
+        status: 'superseded',
+        usage: null,
+        tierName,
+        source: 'live',
+        capturedAt: '',
+        wasForced: Boolean(outcome.wasForced),
+        stillExpired: Boolean(outcome.stillExpired),
+        fromCache: false,
+      };
+    }
+
+    if (persistSnapshot) {
+      commitQuotaSnapshot({ accountId, tierName, summary: outcome.summary, syncSource });
+    }
+    return {
+      status: 'ok',
+      usage: outcome.summary,
+      tierName,
+      source: 'live',
+      capturedAt: outcome.summary.fetchedAt,
+      wasForced: Boolean(outcome.wasForced),
+      stillExpired: Boolean(outcome.stillExpired),
+      fromCache: false,
+    };
+  }
+
+  async function fetchActiveQuota({
+    accountId = '',
+    tierName = '',
+    syncSource = 'manual',
+    forceRefresh = false,
+    persistSnapshot = true,
+  } = {}) {
+    const res = await fetchActiveQuotaDetailed({
+      accountId,
+      tierName,
+      syncSource,
+      forceRefresh,
+      persistSnapshot,
+    });
+    if (res.status === 'ok' && res.usage) {
+      return { usage: res.usage, tierName: res.tierName, source: 'live', capturedAt: res.capturedAt };
+    }
+    if (res.status === 'superseded' && activeCache?.accountId === accountId && activeCache.summary) {
+      return {
+        usage: activeCache.summary,
+        tierName,
+        source: 'live',
+        capturedAt: activeCache.summary.fetchedAt,
+      };
+    }
+    return null;
   }
 
   async function capturePreSwitchSnapshot({ accountId = '', tierName = '' } = {}) {
@@ -288,8 +540,18 @@ export function createQuotaService({
   }
 
   function invalidateCache() {
+    cacheGeneration += 1;
     activeCache = null;
   }
 
-  return { fetchActiveQuota, capturePreSwitchSnapshot, getAccountUsage, buildProjectedUsageMap, invalidateCache };
+  return {
+    fetchActiveQuota,
+    fetchActiveQuotaDetailed,
+    commitQuotaSnapshot,
+    evictSummary,
+    capturePreSwitchSnapshot,
+    getAccountUsage,
+    buildProjectedUsageMap,
+    invalidateCache,
+  };
 }

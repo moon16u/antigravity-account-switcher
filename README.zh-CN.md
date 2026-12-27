@@ -36,8 +36,9 @@
   - 点击「**+ 添加账号**」会自动同步备份当前账号、安全清除当前登录态并重启桌面端应用进入官方 Google 登录页。
   - 完成登录后，回到侧栏点击「**保存当前账号**」即可加密加入切换列表。
   - 在 **Windows 原生**下，打开或刷新侧栏不启动任何子进程；仅在点击「**保存当前账号**」或切号前自动备份时，按需从 Windows 凭据管理器读取 `gemini:antigravity`（优先通过 Python `ctypes` 调用 Win32 `CredReadW`，不可用时回退至无隐藏参数的 `pwsh` / `powershell.exe`）。
-- **本地配额快照、悬浮「查看用量」与「按余量切换」**：
-  - **当前活跃账号**：按需向本地 `language_server` 查询实时配额（内置 `30 秒` 缓存），并在每次切走前自动采集一次终态快照。
+- **本地配额快照、常驻行内余量、悬浮「查看用量」与「按余量切换」**：
+  - **常驻行内 Gemini 余量与自动同步**：打开侧栏即可从本地快照直接展示全部已有快照账号的 Gemini 周 / 5 小时余量（**零额外 RPC**），首屏仅对当前活跃号静默刷新一次；常开侧栏通过 `POST /api/quota/events` 订阅 Sidecar 本地更新（零 LS RPC、零远端请求，侧栏隐藏自动暂停），后台对话刷新或 MCP 更新快照后页面自动同步最新数字。
+  - **当前活跃账号**：按需向本地 `language_server` 查询实时配额（内置 `30 秒` 缓存与过期桶/跨休眠自动穿透复核），并在每次切走前自动采集一次终态快照。
   - **非活跃账号**：直接读取本地快照（`quota-snapshots.json`），**零 RPC、零网络请求**；已过重置时间的配额桶按 100% 推算并标注「**预计已重置** / **预计 100%**」，超过 24 小时的快照显示温和提示，切入后自动校准。
   - **原生悬浮「查看用量」卡片**：悬停或点击每张账号卡底部的「**查看用量**」，以 Antigravity 原生风格悬浮卡片展示分组额度与圆环进度，零页面位移且支持原地刷新。
   - **「按余量切换」**：完全基于本地配额快照与重置倒计时推算挑选余量最充裕的备用号（无快照时回退至最久未用备用号，零远端请求），并在确认弹窗中预览推荐账号与预计余量。
@@ -50,8 +51,8 @@
   - 自动适配 Windows/WSL2 的 *Keep In Menu Bar*（`runInBackground`）托盘模式：先温和关闭可见主窗口，再清理托盘残留进程并等待 `language_server` 落盘退出；Windows 原生经 `cmdkey.exe` 清理旧凭据后以文件交接给桌面端重新导入；重启前支持随机 **`3–8 秒` 切号自然停顿**（`naturalPauseEnabled`，默认开启）。
   - **切号前活跃任务护栏**：自动检测运行中的对话、后台任务、活跃终端与用户子进程，有任务运行时暂停并给出「重新检查并切换」「取消」与记入审计日志（`FORCE_SWITCH_REQUESTED`）的「仍要强制切换」。
 - **事件驱动低额度提醒、MCP 工具与「Agent 自主切号」硬权限门禁**：
-  - **随对话周期触发**：`PostInvocation` Hook（`hooks.json` → `scripts/quota-hook.mjs`）写入节流触发文件，Sidecar 通过 `fs.watch` 监听并异步更新本地 `quota-alert.json`（面板查看实时用量时也会零额外 RPC 同步刷新），空闲挂机严格零请求。`PreInvocation` Hook 毫秒级读取本地快照分级去重注入提醒（**`soft`** 软性收尾提醒 → **`hard`** 硬下限提醒）。
-  - **内置零依赖 stdio MCP 服务（`0.8.6`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
+  - **随对话周期触发**：`PostInvocation` Hook（`hooks.json` → `scripts/quota-hook.mjs`）写入节流触发文件，Sidecar 通过 `fs.watch` 监听并结合跨休眠首刷与预警前强刷复核更新 `quota-alert.json`，空闲挂机严格零请求。`PreInvocation` Hook 毫秒级读取本地快照，按 `resetTime` 实时剔除已过重置点的过期桶后分级去重注入提醒（**`soft`** 软性收尾提醒 → **`hard`** 硬下限提醒）。
+  - **内置零依赖 stdio MCP 服务（`0.8.7`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
   - **「Agent 自主切号」硬权限开关（默认关闭）**：
     - **关闭时**：Agent 仅具备**只读权限**（查询状态、额度与提醒）；MCP 服务层对 `switch_account` 执行 fail-closed 硬拒绝并返回 `AGENT_SWITCH_DISABLED`，「**动态阈值区间**」与「**切号后自动续跑**」同步置灰，手动提醒严格按所选「**低额度提醒阈值**」触发。
     - **开启时**：授权 Agent 在低额度硬下限或用户指令下自主切号（仍受活跃任务护栏约束），并可独立开启会话动态浮动阈值（`dynamicThresholdEnabled`）与「**切号后自动续跑**」（新后端就绪后自动唤醒当前会话，若检测到 Antigravity 原生重启续跑已接管则跳过补发，避免双触发）。
@@ -146,7 +147,7 @@
 
 ## 安全架构
 
-- **鉴权与分级限流**：所有接口强制校验宿主注入的 `ANTIGRAVITY_SIDECAR_UI_TOKEN`（缺失时 `403` 拒绝），启用滑动窗口限流（读 `60 次/分`、用量 `30 次/分`、高级设置 `25 次/分` 并返回 `Retry-After`、重型写操作 `10 次/分`）与跨进程 `switch.lock` 切号互斥锁。
+- **鉴权与分级限流**：所有接口强制校验宿主注入的 `ANTIGRAVITY_SIDECAR_UI_TOKEN`（缺失时 `403` 拒绝），启用基于单调时钟的滑动窗口限流（读 `60 次/分`、本地额度事件订阅 `120 次/分`、用量 `30 次/分`、高级设置 `25 次/分` 并返回 `Retry-After`、重型写操作 `10 次/分`）与跨进程 `switch.lock` 切号互斥锁。
 - **严格 CSP 与无注入前端**：附带严格 `Content-Security-Policy`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store`、`Referrer-Policy: no-referrer` 与 `Permissions-Policy` 响应头；前端全部使用 `textContent` 与标准 DOM API 构建，零 `innerHTML`、零 `eval`、零内联脚本与样式。
 - **OS Keyring 信封加密与本地威胁边界**：每条密文使用 AES-256-GCM 配合唯一 12 字节随机 IV 与 16 字节认证标签，任何篡改直接拒绝解密。在 Windows、macOS 与带 D-Bus 的桌面 Linux 下，256 位主密钥托管于系统原生凭据库（`antigravity-account-switcher:vault-key`）而非与 `vault.enc.json` 同目录明文落盘；密钥写入全程经 `stdin` 传递（绝不进入命令行参数），单进程内做内存缓存，老用户迁移强制回读比对一致后才覆写清理旧 `vault.key`。Windows 用户可在 **控制面板 → 凭据管理器 → Windows 凭据 → 普通凭据 → `antigravity-account-switcher:vault-key`** 查看条目（或运行 `cmdkey /list:antigravity-account-switcher:vault-key`），macOS 用户可在 **钥匙串访问 → 登录 → `antigravity-account-switcher`** 查看。这可有效防范目录打包泄露、云盘误同步与跨用户读取；不过与所有免主密码的桌面凭据库一样，无法抵御已在本机获得同用户完整执行权限的恶意软件。由于 `vault.enc.json` 与本机系统凭据库中的主密钥绑定，更换电脑或重装系统后若仅拷贝旧数据目录，会出现无法解密提示（`VAULT_DECRYPT_FAILED`），此时只需删除旧的 `vault.enc.json` 并通过官方原生登录重新保存账号即可。无系统凭据库环境（如默认 WSL2）自动安全回退至 `0600` `vault.key` 文件。
 - **自动续跑防提示词注入加固**：MCP `switch_account` 不接受 Agent 传入任意自定义续跑文本；开启「切号后自动续跑」时始终使用内置固定良性唤醒语，防止间接 Prompt 注入借切号重启在新账号会话中持久化执行指令。
@@ -158,8 +159,8 @@
 
 ## 仓库结构
 
-- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.6`）
-- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.6`）
+- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.7`）
+- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.7`）
 - `hooks.json` / `scripts/quota-hook.mjs` — 轻量事件驱动 `PreInvocation` / `PostInvocation` Hook
 - `skills/switch-account/SKILL.md` — 面向 Agent 的 `/switch-account` 技能工作流
 - `sidecars/switcher/main.mjs` — Sidecar HTTP 服务、`fs.watch` 触发刷新、安全门禁与限流
@@ -174,7 +175,7 @@
 - `sidecars/switcher/switcher-worker.mjs` — 脱离进程树的独立切号、原生登录与自动续跑执行器（含休眠保留的原地重载路径）
 - `sidecars/switcher/updater.mjs` — 纯手动 GitHub Release 检查与更新模块（支持 Git 快进与纯 Node USTAR/PAX 归档校验、白名单重定向及原子写入）
 - `sidecars/switcher/public/` — 侧栏 Web UI（`index.html`、`app.js`、`styles.css` 及离线 `fonts/GoogleSans-Latin.woff2`，`OFL-1.1`）
-- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `172` 项，覆盖 `in-place-and-memory.test.mjs`、`keyring-relaunch-and-hardening.test.mjs`、`mcp-and-hook.test.mjs`、`relaunch-args.test.mjs`、`switcher.test.mjs` 与 `updater-and-resume.test.mjs`）
+- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `227` 项，覆盖 `in-place-and-memory.test.mjs`、`keyring-relaunch-and-hardening.test.mjs`、`mcp-and-hook.test.mjs`、`quota-events.test.mjs`、`quota-freshness.test.mjs`、`relaunch-args.test.mjs`、`switcher.test.mjs`、`ui-persistent-usage.test.mjs` 与 `updater-and-resume.test.mjs`）
 - `CHANGELOG.md` / `CHANGELOG.zh-CN.md` — 中英文双语更新日志
 
 ## 运行测试

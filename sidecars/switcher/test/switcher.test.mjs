@@ -2339,7 +2339,10 @@ test('active LS quota is persisted privately and inactive usage is projected wit
   const live = await service.getAccountUsage({ id: active.id, activeAccountId: active.id, lsConnected: true });
   assert.equal(live.source, 'live');
   assert.equal(live.usage.groups[0].buckets[0].remainingFraction, 0.08);
-  assert.deepEqual(rpc.mock.calls.map(c => c.arguments), [[env, 'RetrieveUserQuotaSummary', { timeoutMs: 2500, body: {} }]]);
+  assert.deepEqual(rpc.mock.calls.map(c => c.arguments), [
+    [env, 'RetrieveUserQuotaSummary', { timeoutMs: 2500, body: {} }],
+    [env, 'RetrieveUserQuotaSummary', { timeoutMs: 5000, body: { forceRefresh: true } }],
+  ]);
   const record = loadQuotaSnapshots(paths).accounts[active.id];
   assert.equal(record.accountId, active.id);
   assert.equal(record.capturedAt, live.capturedAt);
@@ -2365,7 +2368,7 @@ test('active LS quota is persisted privately and inactive usage is projected wit
   assert.equal(missing.source, 'none');
   assert.equal(missing.hasSnapshot, false);
   assert.equal(missing.usage, null);
-  assert.equal(rpc.mock.callCount(), 1);
+  assert.equal(rpc.mock.callCount(), 2);
 });
 
 test('snapshot projection applies reset and stale boundaries and preserves disabled buckets', () => {
@@ -2651,17 +2654,18 @@ test('filesystem trigger refreshes quota, throttles a second write, and accepts 
   trigger();
   await waitForLevel('hard');
   assert.equal(loadQuotaSnapshots(paths).accounts[active.id].syncSource, 'hook_trigger');
-  const oneRefresh = ['GetUserStatus', 'RetrieveUserQuotaSummary'];
-  assert.deepEqual(methods, oneRefresh);
+  const confirmedAlertRefresh = ['GetUserStatus', 'RetrieveUserQuotaSummary', 'RetrieveUserQuotaSummary'];
+  const healthyRefresh = ['GetUserStatus', 'RetrieveUserQuotaSummary'];
+  assert.deepEqual(methods, confirmedAlertRefresh);
   quota = 0.85;
   now += 60_000;
   trigger();
   await new Promise(resolve => setTimeout(resolve, 450));
-  assert.deepEqual(methods, oneRefresh);
+  assert.deepEqual(methods, confirmedAlertRefresh);
   now += 30_000;
   trigger();
   await waitForLevel('ok');
-  assert.deepEqual(methods, [...oneRefresh, ...oneRefresh]);
+  assert.deepEqual(methods, [...confirmedAlertRefresh, ...healthyRefresh]);
 });
 
 test('public UI uses external assets and local quota and native account controls', () => {
@@ -3293,7 +3297,10 @@ test('settings updates reuse one status RPC and vault read for tier sync, quota 
   try {
     const state = await post('/api/settings/update', { thresholdPercent: 20, revealEmails: true });
     assert.equal(getUserStatus.mock.callCount(), 1);
-    assert.equal(callLsRpc.mock.callCount(), 1);
+    assert.deepEqual(callLsRpc.mock.calls.map(c => c.arguments[2]), [
+      { timeoutMs: 2500, body: {} },
+      { timeoutMs: 5000, body: { forceRefresh: true } },
+    ]);
     assert.equal(reads.mock.calls.filter(call => call.arguments[0] === paths.vaultPath).length, 1);
     assert.equal(state.quotaAlert.activeAccountId, active.id);
     assert.equal(state.accounts[0].email, email);

@@ -6,6 +6,8 @@
   const USAGE_EXPAND_REFRESH_MS = 10_000;
   const SWITCH_MEMORY_MAX_AGE_MS = 5_000;
   const SWITCH_RESULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  const QUOTA_EVENTS_BACKOFF_MIN_MS = 2_000;
+  const QUOTA_EVENTS_BACKOFF_MAX_MS = 30_000;
   const GUARD_TOGGLES = [
     ['guard-watch-weekly', 'watchWeekly', true],
     ['guard-watch-5h', 'watch5h', true],
@@ -404,6 +406,17 @@
   let switchStateTimer = null;
   let dialogOpener = null;
   let suppressDialogCloseRestore = false;
+  let initialActiveUsageFetched = false;
+  const usageInFlightById = {}; // { [id]: { promise, forceRefresh, seq, startedAsActive } }
+  const usageReqSeqById = {}; // { [id]: number }
+  let quotaEventEpoch = null;
+  let quotaEventVersion = null;
+  let quotaEventsLoopId = 0;
+  let quotaEventsActive = false;
+  let quotaEventsAbort = null;
+  let quotaEventsRetryTimer = null;
+  let quotaEventsRetryResolve = null;
+  let quotaEventsBackoffMs = QUOTA_EVENTS_BACKOFF_MIN_MS;
 
   function el(id) {
     return document.getElementById(id);
@@ -587,7 +600,7 @@
     });
   }
 
-  async function apiPost(path, body = {}) {
+  async function apiPost(path, body = {}, { signal } = {}) {
     const fetcher = window.sidecar?.fetch
       ? window.sidecar.fetch
       : (url, opts) =>
@@ -598,6 +611,7 @@
     const res = await fetcher(path, {
       method: 'POST',
       body: JSON.stringify({ ...body, revealEmails: state.revealEmails }),
+      ...(signal ? { signal } : {}),
     });
     let payload = {};
     try {
@@ -616,6 +630,173 @@
       throw err;
     }
     return payload;
+  }
+
+  function isDocumentHidden() {
+    return document.visibilityState === 'hidden' || document.hidden === true;
+  }
+
+  function isValidQuotaEventEpoch(value) {
+    return typeof value === 'string' && value.length > 0;
+  }
+
+  function isValidQuotaEventVersion(value) {
+    return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value > 0;
+  }
+
+  function adoptQuotaEventCursor(epoch, version) {
+    const nextEpoch = isValidQuotaEventEpoch(epoch) ? epoch : null;
+    const nextVersion = isValidQuotaEventVersion(version) ? version : null;
+    const epochChanged = Boolean(nextEpoch && nextEpoch !== quotaEventEpoch);
+    if (epochChanged) {
+      quotaEventEpoch = nextEpoch;
+      quotaEventVersion = nextVersion;
+      return { epochChanged: true, versionAdopted: nextVersion !== null };
+    }
+    if (nextEpoch && !quotaEventEpoch) quotaEventEpoch = nextEpoch;
+    if (nextVersion !== null) {
+      quotaEventVersion = Math.max(quotaEventVersion ?? 0, nextVersion);
+      return { epochChanged: false, versionAdopted: true };
+    }
+    return { epochChanged: false, versionAdopted: false };
+  }
+
+  function adoptQuotaEventVersion(value) {
+    return adoptQuotaEventCursor(null, value).versionAdopted;
+  }
+
+  function stopQuotaEventSubscription() {
+    quotaEventsLoopId += 1;
+    quotaEventsActive = false;
+    if (quotaEventsAbort) {
+      const controller = quotaEventsAbort;
+      quotaEventsAbort = null;
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors while tearing down the subscription.
+      }
+    }
+    if (quotaEventsRetryTimer !== null) {
+      if (typeof clearTimeout === 'function') clearTimeout(quotaEventsRetryTimer);
+      else window.clearTimeout?.(quotaEventsRetryTimer);
+      quotaEventsRetryTimer = null;
+    }
+    if (quotaEventsRetryResolve) {
+      const resolve = quotaEventsRetryResolve;
+      quotaEventsRetryResolve = null;
+      resolve();
+    }
+  }
+
+  async function runQuotaEventsLoop(loopId) {
+    while (loopId === quotaEventsLoopId && quotaEventsActive) {
+      if (isDocumentHidden() || state.data?.switching) {
+        if (loopId === quotaEventsLoopId) stopQuotaEventSubscription();
+        return;
+      }
+      let controller = null;
+      if (typeof AbortController === 'function') {
+        controller = new AbortController();
+        quotaEventsAbort = controller;
+      }
+      let retryDelayMs = null;
+      const requestStartedAt = Date.now();
+      try {
+        const res = await apiPost(
+          '/api/quota/events',
+          { sinceEpoch: quotaEventEpoch, sinceVersion: quotaEventVersion },
+          controller ? { signal: controller.signal } : {}
+        );
+        if (loopId !== quotaEventsLoopId) return;
+        if (quotaEventsAbort === controller) quotaEventsAbort = null;
+        quotaEventsBackoffMs = QUOTA_EVENTS_BACKOFF_MIN_MS;
+        adoptQuotaEventCursor(res?.quotaEventEpoch, res?.quotaEventVersion);
+        if (res?.changed === true && res.usageSnapshots && typeof res.usageSnapshots === 'object') {
+          state.data = {
+            ...(state.data || {}),
+            usageSnapshots: res.usageSnapshots,
+            ...(res.quotaAlert !== undefined ? { quotaAlert: res.quotaAlert } : {}),
+          };
+          hydrateUsageSnapshotsFromState(state.data);
+          syncHydratedUsageDisplays(state.data);
+        } else if (res?.changed !== true && Date.now() - requestStartedAt < 25) {
+          // A closed or misbehaving server can return changed:false immediately; avoid a hot loop.
+          retryDelayMs = quotaEventsBackoffMs;
+          quotaEventsBackoffMs = Math.min(QUOTA_EVENTS_BACKOFF_MAX_MS, quotaEventsBackoffMs * 2);
+        }
+      } catch (err) {
+        if (loopId !== quotaEventsLoopId) return;
+        if (quotaEventsAbort === controller) quotaEventsAbort = null;
+        if (err?.name === 'AbortError' || controller?.signal?.aborted) return;
+        const retryAfterMs = Number.isFinite(Number(err?.retryAfterSec)) && Number(err.retryAfterSec) > 0
+          ? Math.ceil(Number(err.retryAfterSec)) * 1000
+          : 0;
+        retryDelayMs = retryAfterMs > 0 ? retryAfterMs : quotaEventsBackoffMs;
+        quotaEventsBackoffMs = Math.min(QUOTA_EVENTS_BACKOFF_MAX_MS, quotaEventsBackoffMs * 2);
+      }
+      if (loopId !== quotaEventsLoopId || !quotaEventsActive) return;
+      if (retryDelayMs !== null) {
+        const schedule = typeof setTimeout === 'function' ? setTimeout : window.setTimeout;
+        if (typeof schedule !== 'function') return;
+        await new Promise((resolve) => {
+          quotaEventsRetryResolve = resolve;
+          quotaEventsRetryTimer = schedule(() => {
+            quotaEventsRetryTimer = null;
+            quotaEventsRetryResolve = null;
+            resolve();
+          }, retryDelayMs);
+        });
+        if (loopId !== quotaEventsLoopId || !quotaEventsActive) return;
+      }
+    }
+  }
+
+  function ensureQuotaEventSubscription() {
+    if (isDocumentHidden() || state.data?.switching) {
+      stopQuotaEventSubscription();
+      return;
+    }
+    if (typeof quotaEventVersion !== 'number' || !Number.isFinite(quotaEventVersion) || quotaEventVersion <= 0) {
+      return;
+    }
+    if (quotaEventsActive) return;
+    quotaEventsActive = true;
+    quotaEventsLoopId += 1;
+    const loopId = quotaEventsLoopId;
+    void runQuotaEventsLoop(loopId);
+  }
+
+  function applyQuotaEventVersionFromData(data) {
+    adoptQuotaEventCursor(data?.quotaEventEpoch, data?.quotaEventVersion);
+    ensureQuotaEventSubscription();
+  }
+
+  function isStaleQuotaEventState(data) {
+    if (!data || typeof data !== 'object') return false;
+    const dataEpoch = isValidQuotaEventEpoch(data.quotaEventEpoch) ? data.quotaEventEpoch : null;
+    const dataVersion = isValidQuotaEventVersion(data.quotaEventVersion) ? data.quotaEventVersion : null;
+    if (dataVersion === null || quotaEventVersion === null) return false;
+    if (dataEpoch !== quotaEventEpoch) return false;
+    return dataVersion < quotaEventVersion;
+  }
+
+  function buildServerStateData(data) {
+    if (!data || typeof data !== 'object') return data;
+    if (!isStaleQuotaEventState(data) || !state.data || typeof state.data !== 'object') return data;
+    return {
+      ...data,
+      ...(state.data.usageSnapshots && typeof state.data.usageSnapshots === 'object'
+        ? { usageSnapshots: state.data.usageSnapshots }
+        : {}),
+      ...(state.data.quotaAlert !== undefined ? { quotaAlert: state.data.quotaAlert } : {}),
+    };
+  }
+
+  function applyServerStateData(data) {
+    state.data = buildServerStateData(data);
+    applyQuotaEventVersionFromData(data);
+    hydrateUsageSnapshotsFromState(state.data);
   }
 
   function pickDisplayEmail(item) {
@@ -1497,6 +1678,12 @@
       for (const k of Object.keys(state.usageLastFetchAt)) {
         if (!validIds.has(k)) delete state.usageLastFetchAt[k];
       }
+      for (const k of Object.keys(usageInFlightById)) {
+        if (!validIds.has(k)) {
+          delete usageInFlightById[k];
+          usageReqSeqById[k] = (usageReqSeqById[k] || 0) + 1;
+        }
+      }
     }
     el('saved-count').textContent = String(accounts.length);
     const listEl = el('accounts-list');
@@ -1832,19 +2019,22 @@
     scheduleSwitchStateRefresh();
   }
 
-  async function refreshState(silent = false, { reportErrors = true } = {}) {
+  async function refreshState(silent = false, { reportErrors = true, autoFetchActiveUsage = false } = {}) {
     state.loadingState = true;
     applyStaticText();
     renderGuardSettings();
     try {
       const data = await apiPost('/api/state', { forceMemoryRefresh: false });
-      state.data = data;
+      applyServerStateData(data);
       if (!silent) showNotice('');
     } catch (err) {
       if (reportErrors) showNotice(err.message || t('errReadState'), 'err');
     } finally {
       state.loadingState = false;
       render();
+    }
+    if (autoFetchActiveUsage) {
+      maybeInitialFetchActiveUsage();
     }
   }
 
@@ -1883,11 +2073,7 @@
           showNotice(t('errGuardSave'), 'err');
         }
       } finally {
-        if (data?.settings) {
-          const { settings, logs, quotaAlert } = data;
-          state.data = { ...state.data, settings, logs, quotaAlert, memoryUsage: data.memoryUsage ?? state.data?.memoryUsage };
-          renderLogs(state.data);
-        }
+        applySettingsStateUpdate(data);
         for (const field of Object.keys(patch)) {
           if (state.guardPatch[field] === patch[field]) delete state.guardPatch[field];
         }
@@ -1954,11 +2140,7 @@
           showNotice(message, 'err');
         }
       } finally {
-        if (data?.settings) {
-          const { settings, logs, quotaAlert } = data;
-          state.data = { ...state.data, settings, logs, quotaAlert, memoryUsage: data.memoryUsage ?? state.data?.memoryUsage };
-          renderLogs(state.data);
-        }
+        applySettingsStateUpdate(data);
         state.relaunchArgsSaving = false;
         let shouldRestoreEditFocus = false;
         if (saved) {
@@ -1987,6 +2169,166 @@
       }
     });
     await guardSaveQueue;
+  }
+
+  function syncHydratedUsageDisplays(data = state.data) {
+    const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+    for (const acc of accounts) {
+      if (!acc?.id) continue;
+      const item = el(`account-item-${acc.id}`);
+      if (!item) continue;
+      renderUsageInlineSummary(item, acc);
+      if (item.querySelector('.usage-popover:popover-open')) {
+        updateUsagePopover(acc.id);
+      }
+    }
+  }
+
+  function applySettingsStateUpdate(data) {
+    if (!data?.settings) return;
+    const stale = isStaleQuotaEventState(data);
+    const { settings, logs, quotaAlert } = data;
+    const nextUsageSnapshots = stale && state.data?.usageSnapshots && typeof state.data.usageSnapshots === 'object'
+      ? state.data.usageSnapshots
+      : (data.usageSnapshots && typeof data.usageSnapshots === 'object' ? data.usageSnapshots : null);
+    state.data = {
+      ...state.data,
+      settings,
+      logs,
+      quotaAlert: stale && state.data?.quotaAlert !== undefined ? state.data.quotaAlert : quotaAlert,
+      memoryUsage: data.memoryUsage ?? state.data?.memoryUsage,
+      ...(nextUsageSnapshots ? { usageSnapshots: nextUsageSnapshots } : {}),
+    };
+    applyQuotaEventVersionFromData(data);
+    if (nextUsageSnapshots) {
+      hydrateUsageSnapshotsFromState(state.data);
+      syncHydratedUsageDisplays(state.data);
+    }
+    renderLogs(state.data);
+  }
+
+  function parseTimestampMs(iso) {
+    if (!iso) return NaN;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+
+  function findActiveSavedAccount(data = state.data) {
+    const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+    return accounts.find((acc) => acc?.isActive) || null;
+  }
+
+  function buildHydratedSnapshotEntry(snap) {
+    return {
+      status: 'loaded',
+      data: snap.usage,
+      source: snap.source || 'snapshot',
+      capturedAt: snap.capturedAt || '',
+      isStale: Boolean(snap.isStale),
+      estimatedAnyReset: Boolean(snap.estimatedAnyReset),
+      hasSnapshot: snap.hasSnapshot !== false,
+      hydratedFromState: true,
+      error: '',
+    };
+  }
+
+  function rehydrateAccountSnapshot(acc) {
+    if (!acc?.id) return;
+    const snap = state.data?.usageSnapshots?.[acc.id];
+    if (snap && typeof snap === 'object' && snap.usage) {
+      state.usageById[acc.id] = buildHydratedSnapshotEntry(snap);
+    } else {
+      delete state.usageById[acc.id];
+    }
+    delete state.usageLastFetchAt[acc.id];
+  }
+
+  function hydrateUsageSnapshotsFromState(data) {
+    const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+    const snapshots = data?.usageSnapshots && typeof data.usageSnapshots === 'object'
+      ? data.usageSnapshots
+      : null;
+
+    for (const acc of accounts) {
+      if (!acc?.id) continue;
+      const inFlight = usageInFlightById[acc.id];
+      const inFlightRoleMismatch = Boolean(inFlight && inFlight.startedAsActive !== Boolean(acc.isActive));
+      if (inFlightRoleMismatch) {
+        usageReqSeqById[acc.id] = (usageReqSeqById[acc.id] || 0) + 1;
+        delete usageInFlightById[acc.id];
+        delete state.usageLastFetchAt[acc.id];
+      }
+      if (!snapshots) {
+        if (inFlightRoleMismatch) delete state.usageById[acc.id];
+        continue;
+      }
+
+      const prev = state.usageById[acc.id];
+      const snap = snapshots[acc.id];
+      const transitionedFromLiveToInactive = Boolean(!acc.isActive && prev?.source === 'live');
+      const transitionedFromNoneToActive = Boolean(acc.isActive && prev?.source === 'none');
+      if (!snap || typeof snap !== 'object' || !snap.usage) {
+        if (prev && (inFlightRoleMismatch || prev.status !== 'loading') &&
+            (inFlightRoleMismatch || prev.hydratedFromState || transitionedFromLiveToInactive || transitionedFromNoneToActive)) {
+          delete state.usageById[acc.id];
+          if (transitionedFromLiveToInactive || transitionedFromNoneToActive) {
+            delete state.usageLastFetchAt[acc.id];
+          }
+        }
+        continue;
+      }
+
+      const nextEntry = buildHydratedSnapshotEntry(snap);
+
+      if (!inFlightRoleMismatch && prev?.status === 'loading') {
+        const snapMs = parseTimestampMs(snap.capturedAt);
+        const prevMs = parseTimestampMs(prev.capturedAt || prev.data?.fetchedAt);
+        if (!prev.data || (Number.isFinite(snapMs) && (!Number.isFinite(prevMs) || snapMs > prevMs))) {
+          state.usageById[acc.id] = {
+            ...nextEntry,
+            status: 'loading',
+          };
+        }
+        continue;
+      }
+
+      if (acc.isActive && !inFlightRoleMismatch) {
+        const prevIsLive = prev?.source === 'live' && prev?.status === 'loaded';
+        if (prevIsLive) {
+          const snapMs = parseTimestampMs(snap.capturedAt);
+          const prevMs = parseTimestampMs(prev.capturedAt || prev.data?.fetchedAt);
+          if (!(Number.isFinite(snapMs) && Number.isFinite(prevMs) && snapMs > prevMs)) {
+            continue;
+          }
+        }
+      }
+
+      if (transitionedFromLiveToInactive || transitionedFromNoneToActive) {
+        delete state.usageLastFetchAt[acc.id];
+      }
+      state.usageById[acc.id] = nextEntry;
+    }
+  }
+
+  function maybeInitialFetchActiveUsage() {
+    if (initialActiveUsageFetched) return;
+    const data = state.data;
+    if (!data?.active?.lsConnected || data?.switching) return;
+    const activeAcc = findActiveSavedAccount(data);
+    if (!activeAcc?.id) return;
+    const current = state.usageById[activeAcc.id];
+    if (current?.status === 'loading') return;
+    const lastFetchAt = state.usageLastFetchAt[activeAcc.id] || 0;
+    const now = Date.now();
+    if (lastFetchAt > 0 && now - lastFetchAt < USAGE_EXPAND_REFRESH_MS) return;
+    if (current?.source === 'live' && current?.status === 'loaded') {
+      const capturedMs = parseTimestampMs(current.capturedAt || current.data?.fetchedAt);
+      if (Number.isFinite(capturedMs) && now - capturedMs >= 0 && now - capturedMs < USAGE_EXPAND_REFRESH_MS) {
+        return;
+      }
+    }
+    initialActiveUsageFetched = true;
+    void loadAccountUsage(activeAcc.id, { forceRefresh: false });
   }
 
   function extractInlineGeminiBuckets(usage) {
@@ -2050,17 +2392,18 @@
   }
 
   function updateUsagePopover(id) {
-    const popover = el(`usage-popover-${id}`);
     const account = state.data?.accounts?.find((acc) => acc.id === id);
-    if (!popover || !account) return;
+    if (!account) return;
     const item = el(`account-item-${id}`);
     if (item) renderUsageInlineSummary(item, account);
-    const restoreFocus = popover.contains(document.activeElement);
+    const popover = el(`usage-popover-${id}`);
+    if (!popover) return;
+    const restoreFocus = Boolean(popover.contains?.(document.activeElement));
     const switching = Boolean(state.data?.switching || state.busy);
     popover.replaceChildren(createUsageCardNode(account, switching));
     if (restoreFocus) {
       const control = popover.querySelector('button:not(:disabled)') || popover;
-      control.focus({ preventScroll: true });
+      control.focus?.({ preventScroll: true });
     }
   }
 
@@ -2075,7 +2418,7 @@
     const account = state.data?.accounts?.find((acc) => acc.id === accId);
     if (!account) return;
     const current = state.usageById[accId];
-    const isInitialExpand = !current || current.status === 'idle';
+    const isInitialExpand = !current || current.status === 'idle' || Boolean(current.hydratedFromState);
     const elapsed = Date.now() - (state.usageLastFetchAt[accId] || 0);
     if (current?.status !== 'loading' &&
         (isInitialExpand || current.status === 'error' || elapsed > USAGE_EXPAND_REFRESH_MS)) {
@@ -2088,6 +2431,14 @@
   async function loadAccountUsage(id, { forceRefresh = false } = {}) {
     const account = state.data?.accounts?.find((acc) => acc.id === id);
     if (!account) return;
+    const startedAsActive = Boolean(account.isActive);
+    const effectiveForceRefresh = Boolean(startedAsActive && forceRefresh);
+    const existingInFlight = usageInFlightById[id];
+    if (existingInFlight && existingInFlight.startedAsActive === startedAsActive) {
+      if (!effectiveForceRefresh || existingInFlight.forceRefresh) {
+        return existingInFlight.promise;
+      }
+    }
     const prev = state.usageById[id] || {
       data: null,
       source: 'none',
@@ -2096,52 +2447,79 @@
       estimatedAnyReset: false,
       hasSnapshot: false,
     };
-    if (prev.status === 'loading') return;
+    const seq = (usageReqSeqById[id] || 0) + 1;
+    usageReqSeqById[id] = seq;
     state.usageById[id] = {
       ...prev,
       status: 'loading',
       error: '',
     };
     updateUsagePopover(id);
-    try {
-      const res = await apiPost('/api/accounts/usage', {
-        id,
-        forceRefresh: Boolean(account.isActive && forceRefresh),
-      });
-      const currentAccount = state.data?.accounts?.find((acc) => acc.id === id);
-      if (!currentAccount) return;
-      state.usageById[id] = {
-        status: 'loaded',
-        data: res?.usage ?? null,
-        source: res?.source ?? 'none',
-        capturedAt: res?.capturedAt ?? '',
-        isStale: Boolean(res?.isStale),
-        estimatedAnyReset: Boolean(res?.estimatedAnyReset),
-        hasSnapshot: Boolean(res?.hasSnapshot),
-        error: '',
-      };
-      state.usageLastFetchAt[id] = Date.now();
-      if (res?.tierName && currentAccount.tierName !== res.tierName) {
-        state.data = {
-          ...state.data,
-          accounts: state.data.accounts.map((a) =>
-            a.id === id && a.tierName !== res.tierName ? { ...a, tierName: res.tierName } : a
-          ),
-        };
-        const item = el(`account-item-${id}`);
-        if (item) updateAccountTier(item, res.tierName);
-      }
-    } catch (err) {
-      if (state.usageById[id]) {
+    const requestPromise = (async () => {
+      try {
+        const res = await apiPost('/api/accounts/usage', {
+          id,
+          forceRefresh: effectiveForceRefresh,
+        });
+        const currentAccount = state.data?.accounts?.find((acc) => acc.id === id);
+        if (seq !== usageReqSeqById[id] || !currentAccount || Boolean(currentAccount.isActive) !== startedAsActive) {
+          if (currentAccount && seq === usageReqSeqById[id]) {
+            rehydrateAccountSnapshot(currentAccount);
+          }
+          return;
+        }
         state.usageById[id] = {
-          ...prev,
-          status: 'error',
-          error: err?.message || t('errUsageFailed'),
+          status: 'loaded',
+          data: res?.usage ?? null,
+          source: res?.source ?? 'none',
+          capturedAt: res?.capturedAt ?? '',
+          isStale: Boolean(res?.isStale),
+          estimatedAnyReset: Boolean(res?.estimatedAnyReset),
+          hasSnapshot: Boolean(res?.hasSnapshot),
+          hydratedFromState: false,
+          error: '',
         };
+        state.usageLastFetchAt[id] = Date.now();
+        if (res?.tierName && currentAccount.tierName !== res.tierName) {
+          state.data = {
+            ...state.data,
+            accounts: state.data.accounts.map((a) =>
+              a.id === id && a.tierName !== res.tierName ? { ...a, tierName: res.tierName } : a
+            ),
+          };
+          const item = el(`account-item-${id}`);
+          if (item) updateAccountTier(item, res.tierName);
+        }
+      } catch (err) {
+        if (seq !== usageReqSeqById[id]) return;
+        const currentAccount = state.data?.accounts?.find((acc) => acc.id === id);
+        if (!currentAccount || Boolean(currentAccount.isActive) !== startedAsActive) {
+          if (currentAccount) rehydrateAccountSnapshot(currentAccount);
+          return;
+        }
+        if (state.usageById[id]) {
+          state.usageById[id] = {
+            ...prev,
+            status: 'error',
+            error: err?.message || t('errUsageFailed'),
+          };
+        }
+      } finally {
+        if (usageInFlightById[id]?.seq === seq) {
+          delete usageInFlightById[id];
+        }
+        if (seq === usageReqSeqById[id]) {
+          updateUsagePopover(id);
+        }
       }
-    } finally {
-      updateUsagePopover(id);
-    }
+    })();
+    usageInFlightById[id] = {
+      promise: requestPromise,
+      forceRefresh: effectiveForceRefresh,
+      seq,
+      startedAsActive,
+    };
+    return requestPromise;
   }
 
   async function refreshAll() {
@@ -2153,12 +2531,18 @@
     const startedAt = Date.now();
     try {
       const data = await apiPost('/api/state', { forceMemoryRefresh: true });
-      state.data = data;
+      applyServerStateData(data);
       render();
+      const usageIds = new Set();
+      for (const popover of document.querySelectorAll('.usage-popover:popover-open')) {
+        if (popover?.dataset?.accountId) usageIds.add(popover.dataset.accountId);
+      }
+      if (state.data?.active?.lsConnected && !state.data?.switching) {
+        const activeAcc = findActiveSavedAccount(state.data);
+        if (activeAcc?.id) usageIds.add(activeAcc.id);
+      }
       await Promise.allSettled(
-        Array.from(document.querySelectorAll('.usage-popover:popover-open'), (popover) =>
-          loadAccountUsage(popover.dataset.accountId, { forceRefresh: true })
-        )
+        Array.from(usageIds, (accountId) => loadAccountUsage(accountId, { forceRefresh: true }))
       );
     } catch (err) {
       showNotice(err.message || t('errReadState'), 'err');
@@ -2180,9 +2564,12 @@
       const res = await fn();
       if (res && typeof res === 'object') {
         if (res.active && res.accounts) {
-          state.data = res;
+          applyServerStateData(res);
         } else if (res.switching) {
           state.data = { ...(state.data || {}), switching: true };
+          applyQuotaEventVersionFromData(res);
+        } else {
+          applyQuotaEventVersionFromData(res);
         }
         if (res.switching && res.message) {
           showNotice(res.message, 'ok');
@@ -2206,6 +2593,7 @@
       if (res && typeof res === 'object' && res.switching) {
         state.data = { ...(state.data || {}), switching: true };
       }
+      ensureQuotaEventSubscription();
       state.confirm = null;
       if (confirmTarget.type === 'new-login' && res?.switching && res?.memoryCapReached && res?.message) {
         showNotice(res.message, 'ok');
@@ -2316,6 +2704,12 @@
   }
 
   function bindEvents() {
+    document.addEventListener('visibilitychange', () => {
+      if (isDocumentHidden()) stopQuotaEventSubscription();
+      else ensureQuotaEventSubscription();
+    });
+    window.addEventListener('pagehide', () => stopQuotaEventSubscription());
+    window.addEventListener('beforeunload', () => stopQuotaEventSubscription());
     document.addEventListener('toggle', handleUsagePopoverToggle, { capture: true });
     const dialog = el('confirm-dialog');
     dialog.addEventListener('close', () => {
@@ -2451,6 +2845,6 @@
   document.addEventListener('DOMContentLoaded', () => {
     syncScheme();
     bindEvents();
-    refreshState(true);
+    refreshState(true, { autoFetchActiveUsage: true });
   });
 })();

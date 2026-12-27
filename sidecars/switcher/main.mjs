@@ -1,16 +1,28 @@
-import { readFileSync, realpathSync, watch } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  watch,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { callLsRpc, detectActiveWork } from './active-work.mjs';
 import { createMemoryMonitor, shouldForceFullRestartForMemory } from './memory-monitor.mjs';
-import { createQuotaService, deleteQuotaSnapshot, normalizeQuotaSummary } from './quota-snapshots.mjs';
+import { createQuotaService, deleteQuotaSnapshot, hasExpiredQuotaBucket, normalizeQuotaSummary } from './quota-snapshots.mjs';
 import { resolveWindowsDirs, spawnDetachedWorker } from './platform.mjs';
 import { applyPluginUpdate, checkForPluginUpdate, getCurrentPluginVersion } from './updater.mjs';
 import {
   computeNaturalPauseMs,
   computeSessionThresholds,
   evaluateQuotaAlert,
+  extractGeminiBuckets,
   isInPlaceSwitchFeatureEnabled,
   loadGuardSettings,
   pickBestBackupAccount,
@@ -42,6 +54,7 @@ import {
   sanitizeActiveState,
   SWITCH_JOB_LOCK_TTL_MS,
   syncActiveAccountTier,
+  UUID_RE,
 } from './vault.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -104,11 +117,11 @@ async function loadSidecarSdk() {
   }
 }
 
-function createRateLimiter(maxRequests, windowMs) {
+function createRateLimiter(maxRequests, windowMs, nowFn = () => performance.now()) {
   const hits = [];
   return function check() {
-    const now = Date.now();
-    while (hits.length > 0 && now - hits[0] >= windowMs) {
+    const now = nowFn();
+    while (hits.length > 0 && (now < hits[0] || now - hits[0] >= windowMs)) {
       hits.shift();
     }
     if (hits.length >= maxRequests) {
@@ -175,7 +188,17 @@ export async function createApp(options = {}) {
   const paths = resolvePaths(env, options.pathOverrides);
   const tokenStoreOpts = options.tokenStoreOpts;
   const callLsRpcFn = options.callLsRpc || callLsRpc;
-  const quotaService = options.quotaService || createQuotaService({ paths, env, callLsRpcFn });
+  const nowFn = options.nowFn || (() => Date.now());
+  const monotonicNowFn = options.monotonicNowFn || (() => performance.now());
+  const sleepIdleForceRefreshMs = options.sleepIdleForceRefreshMs ?? 30 * 60_000;
+  const sleepClockDriftMs = options.sleepClockDriftMs ?? 60_000;
+  const quotaService = options.quotaService || createQuotaService({
+    paths,
+    env,
+    callLsRpcFn,
+    nowFn,
+    ...(options.quotaServiceOptions || {}),
+  });
   const inPlaceFeatureEnabled = isInPlaceSwitchFeatureEnabled(env, options);
   const toEffectiveSettings = (settings) => (
     inPlaceFeatureEnabled ? settings : { ...settings, inPlaceSwitchEnabled: false }
@@ -192,10 +215,27 @@ export async function createApp(options = {}) {
         useVaultKeyring: paths.useVaultKeyring,
         useTokenKeyring: paths.useTokenKeyring,
       }));
-  const readLimit = createRateLimiter(options.readLimit ?? 60, 60_000);
-  const writeLimit = createRateLimiter(options.writeLimit ?? 10, 60_000);
-  const settingsLimit = createRateLimiter(options.settingsLimit ?? 25, 60_000);
-  const updateLimit = createRateLimiter(options.updateLimit ?? 10, 60_000);
+  const readLimit = createRateLimiter(options.readLimit ?? 60, 60_000, monotonicNowFn);
+  const writeLimit = createRateLimiter(options.writeLimit ?? 10, 60_000, monotonicNowFn);
+  const settingsLimit = createRateLimiter(options.settingsLimit ?? 25, 60_000, monotonicNowFn);
+  const updateLimit = createRateLimiter(options.updateLimit ?? 10, 60_000, monotonicNowFn);
+  const eventsLimit = createRateLimiter(options.eventsLimit ?? 120, 60_000, monotonicNowFn);
+  const rawQuotaEventDefaultTimeoutMs = Number(options.quotaEventDefaultTimeoutMs ?? 25_000);
+  const quotaEventDefaultTimeoutMs = Number.isFinite(rawQuotaEventDefaultTimeoutMs)
+    ? Math.min(25_000, Math.max(50, Math.floor(rawQuotaEventDefaultTimeoutMs)))
+    : 25_000;
+  const rawQuotaEventMaxWaiters = Number(options.quotaEventMaxWaiters ?? 16);
+  const quotaEventMaxWaiters = Number.isFinite(rawQuotaEventMaxWaiters)
+    ? Math.max(1, Math.floor(rawQuotaEventMaxWaiters))
+    : 16;
+  const quotaEventEpoch =
+    typeof options.quotaEventEpoch === 'string' && options.quotaEventEpoch
+      ? options.quotaEventEpoch
+      : randomBytes(8).toString('hex');
+  const rawWatcherRetryDelayMs = Number(options.watcherRetryDelayMs ?? 1000);
+  const watcherRetryDelayMs = Number.isFinite(rawWatcherRetryDelayMs)
+    ? Math.max(10, Math.floor(rawWatcherRetryDelayMs))
+    : 1000;
   const pluginRoot = options.pluginRoot || PLUGIN_ROOT;
   const runningPluginVersion = (() => {
     try {
@@ -207,12 +247,62 @@ export async function createApp(options = {}) {
   const checkUpdateFn = options.checkUpdateFn || (() => checkForPluginUpdate({ pluginRoot }));
   const applyUpdateFn = options.applyUpdateFn || ((targetTag) => applyPluginUpdate({ pluginRoot, targetTag }));
   let updateInProgress = false;
-  const usageLimit = createRateLimiter(options.usageLimit ?? options.remoteLimit ?? 30, 60_000);
+  const usageLimit = createRateLimiter(options.usageLimit ?? options.remoteLimit ?? 30, 60_000, monotonicNowFn);
   const minTriggerIntervalMs = options.triggerMinIntervalMs ?? 55_000;
   const sessionThresholdState = { key: '', thresholds: null };
+  let lastRefreshWallMs = NaN;
+  let lastRefreshMonoMs = NaN;
+  let pendingWakeForceRefresh = false;
+  let lifecycleGeneration = 0;
+  let alertCommitSeq = 0;
+  let lastCommittedAlertSeq = 0;
+  const unsavedCooldownByEmail = new Map();
+  const unsavedExpiredRevalidateCooldownMs = options.quotaServiceOptions?.expiredRevalidateCooldownMs ?? 30_000;
   let pendingRefresh = Promise.resolve();
   let triggerWatcher = null;
   let triggerDebounce = null;
+  let snapshotDebounce = null;
+  let watcherActive = false;
+  let watcherRetryTimer = null;
+  let quotaEventVersion = 1;
+  const quotaEventWaiters = new Set();
+  let closed = false;
+  let lastSelfSnapshotFingerprint = '';
+  let lastObservedSnapshotFingerprint = '';
+  const MAX_QUOTA_SNAPSHOT_FINGERPRINT_BYTES = 256 * 1024;
+
+  function readQuotaSnapshotsFingerprint() {
+    let fd;
+    try {
+      const linkStat = lstatSync(paths.quotaSnapshotsPath);
+      if (!linkStat.isFile() || linkStat.isSymbolicLink() || linkStat.size > MAX_QUOTA_SNAPSHOT_FINGERPRINT_BYTES) {
+        return '';
+      }
+      fd = openSync(paths.quotaSnapshotsPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size > MAX_QUOTA_SNAPSHOT_FINGERPRINT_BYTES) return '';
+      const bytes = Buffer.alloc(st.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, null);
+        if (!count) return '';
+        offset += count;
+      }
+      return createHash('sha256').update(bytes).digest('hex');
+    } catch {
+      return '';
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close failure on best-effort fingerprint reads.
+        }
+      }
+    }
+  }
+
+  lastObservedSnapshotFingerprint = readQuotaSnapshotsFingerprint();
 
   function jsonResponse(payload, status = 200, headers = {}) {
     return new Response(JSON.stringify(payload), {
@@ -263,9 +353,77 @@ export async function createApp(options = {}) {
     return `${gb.endsWith('.0') ? gb.slice(0, -2) : gb} GB`;
   }
 
-  function persistQuotaAlertFromSummary({ settings, lsUser, accounts, activeAccount, summary, activeEmail }) {
-    if (!summary?.groups?.length) return readQuotaAlertSnapshot(paths);
-    const activeAccountId = activeAccount?.id || '';
+  function bumpLifecycleGeneration() {
+    lifecycleGeneration += 1;
+    unsavedCooldownByEmail.clear();
+    quotaService.invalidateCache();
+  }
+
+  function buildLocalUsageSnapshots(accounts) {
+    const usageSnapshots = {};
+    for (const [id, snap] of quotaService.buildProjectedUsageMap(accounts, { nowMs: nowFn() })) {
+      usageSnapshots[id] = {
+        usage: snap.usage,
+        source: snap.source,
+        capturedAt: snap.capturedAt,
+        isStale: snap.isStale,
+        estimatedAnyReset: snap.estimatedAnyReset,
+        hasSnapshot: true,
+      };
+    }
+    return usageSnapshots;
+  }
+
+  function buildQuotaEventPayload(changed) {
+    if (!changed) {
+      return { ok: true, changed: false, quotaEventEpoch, quotaEventVersion };
+    }
+    const vault = loadVault(paths, env);
+    const accounts = listPublicAccounts(paths, stateIdentity?.activeEmail || '', {
+      revealEmails: false,
+      activeTierName: stateIdentity?.activeTierName || '',
+      env,
+      vault,
+    });
+    return {
+      ok: true,
+      changed: true,
+      quotaEventEpoch,
+      quotaEventVersion,
+      usageSnapshots: buildLocalUsageSnapshots(accounts),
+      quotaAlert: readQuotaAlertSnapshot(paths),
+    };
+  }
+
+  function notifyQuotaEvent() {
+    quotaEventVersion += 1;
+    lastSelfSnapshotFingerprint = readQuotaSnapshotsFingerprint();
+    const waiters = Array.from(quotaEventWaiters);
+    quotaEventWaiters.clear();
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      let payload;
+      try {
+        payload = buildQuotaEventPayload(true);
+      } catch {
+        payload = { ok: true, changed: true, quotaEventEpoch, quotaEventVersion, usageSnapshots: {}, quotaAlert: null };
+      }
+      waiter.resolve(payload);
+    }
+  }
+
+  function syncExternalSnapshotChange() {
+    if (closed) return false;
+    const fingerprint = readQuotaSnapshotsFingerprint();
+    if (!fingerprint) return false;
+    if (fingerprint === lastSelfSnapshotFingerprint) return false;
+    if (fingerprint === lastObservedSnapshotFingerprint) return false;
+    lastObservedSnapshotFingerprint = fingerprint;
+    notifyQuotaEvent();
+    return true;
+  }
+
+  function resolveSessionThresholds(settings, activeAccountId, activeEmail) {
     const effectiveDynamic = Boolean(settings.autoSwitchEnabled && settings.dynamicThresholdEnabled);
     const key = JSON.stringify([activeAccountId || activeEmail, settings.thresholdPercent, effectiveDynamic]);
     if (sessionThresholdState.key !== key) {
@@ -274,15 +432,198 @@ export async function createApp(options = {}) {
         dynamicEnabled: effectiveDynamic,
       });
     }
-    const alert = evaluateQuotaAlert(summary, settings, { sessionThresholds: sessionThresholdState.thresholds });
+    return sessionThresholdState.thresholds;
+  }
+
+  function detectSleepOrClockAnomaly(refWallMs, refMonoMs, nowMs, monoMs) {
+    if (!Number.isFinite(refWallMs) || !Number.isFinite(refMonoMs)) {
+      return false;
+    }
+    const wallDelta = nowMs - refWallMs;
+    const monoDelta = monoMs - refMonoMs;
+    return (
+      wallDelta >= sleepIdleForceRefreshMs ||
+      (wallDelta - monoDelta) >= sleepClockDriftMs ||
+      wallDelta <= -sleepClockDriftMs ||
+      nowMs < refWallMs
+    );
+  }
+
+  function isPostSleepOrLongIdle(nowMs = nowFn(), monoMs = monotonicNowFn()) {
+    return pendingWakeForceRefresh || detectSleepOrClockAnomaly(lastRefreshWallMs, lastRefreshMonoMs, nowMs, monoMs);
+  }
+
+  function hasExpiredTriggeredBucket(alert, nowMs) {
+    const buckets = Array.isArray(alert?.triggeredBuckets) ? alert.triggeredBuckets : [];
+    for (const bucketId of buckets) {
+      const resetTime =
+        bucketId === 'gemini-weekly'
+          ? alert.weeklyResetTime
+          : bucketId === 'gemini-5h'
+            ? alert.fiveHourResetTime
+            : '';
+      if (typeof resetTime === 'string' && resetTime.trim()) {
+        const resetMs = Date.parse(resetTime);
+        if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isMalformedConfirmResponse(initialAlert, confirmedSummary) {
+    if (!confirmedSummary?.groups?.length) return true;
+    const { weeklyBucket, fiveHourBucket } = extractGeminiBuckets(confirmedSummary);
+    const triggered = Array.isArray(initialAlert?.triggeredBuckets) ? initialAlert.triggeredBuckets : [];
+    for (const bucketId of triggered) {
+      const bucket = bucketId === 'gemini-weekly' ? weeklyBucket : bucketId === 'gemini-5h' ? fiveHourBucket : null;
+      if (!bucket) return true;
+      if (bucket.disabled) continue;
+      if (typeof bucket.remainingFraction !== 'number' || !Number.isFinite(bucket.remainingFraction)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function requestUnsavedSummary(forceRefresh) {
+    try {
+      const raw = await callLsRpcFn(env, 'RetrieveUserQuotaSummary', {
+        timeoutMs: forceRefresh ? 5000 : 2500,
+        body: forceRefresh ? { forceRefresh: true } : {},
+      });
+      const summary = normalizeQuotaSummary(raw);
+      return summary?.groups.length ? summary : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchActiveSummaryForAlert({
+    activeAccount,
+    activeEmail = '',
+    forceRefresh,
+    syncSource,
+    persistSnapshot = false,
+  }) {
+    if (activeAccount) {
+      if (typeof quotaService.fetchActiveQuotaDetailed === 'function') {
+        const res = await quotaService.fetchActiveQuotaDetailed({
+          accountId: activeAccount.id,
+          tierName: activeAccount.tierName,
+          forceRefresh,
+          syncSource,
+          persistSnapshot,
+        });
+        return {
+          status: res.status,
+          summary: res.usage?.groups?.length ? res.usage : null,
+          wasForced: Boolean(res.wasForced),
+          stillExpired: Boolean(res.stillExpired),
+          fromCache: Boolean(res.fromCache),
+        };
+      }
+      const live = await quotaService.fetchActiveQuota({
+        accountId: activeAccount.id,
+        tierName: activeAccount.tierName,
+        forceRefresh,
+        syncSource,
+        persistSnapshot,
+      });
+      const summary = live?.usage?.groups?.length ? live.usage : null;
+      return {
+        status: summary ? 'ok' : 'failed',
+        summary,
+        wasForced: Boolean(forceRefresh),
+        stillExpired: summary ? hasExpiredQuotaBucket(summary, nowFn()) : false,
+        fromCache: false,
+      };
+    }
+
+    const startGen = lifecycleGeneration;
+    const emailKey = normalizeEmail(activeEmail);
+    const summary = await requestUnsavedSummary(forceRefresh);
+    if (startGen !== lifecycleGeneration) {
+      return { status: 'invalidated', summary: null, wasForced: Boolean(forceRefresh), stillExpired: false, fromCache: false };
+    }
+    if (!summary) {
+      return { status: 'failed', summary: null, wasForced: Boolean(forceRefresh), stillExpired: false, fromCache: false };
+    }
+    if (!forceRefresh && hasExpiredQuotaBucket(summary, nowFn())) {
+      const revalNow = nowFn();
+      const cooldownEntry = emailKey ? unsavedCooldownByEmail.get(emailKey) : null;
+      const inCooldown = Boolean(
+        cooldownEntry &&
+          Number.isFinite(cooldownEntry.at) &&
+          revalNow >= cooldownEntry.at &&
+          revalNow - cooldownEntry.at < unsavedExpiredRevalidateCooldownMs
+      );
+      if (inCooldown) {
+        return cooldownEntry.ok
+          ? { status: 'ok', summary, wasForced: false, stillExpired: true, fromCache: false }
+          : { status: 'failed', summary: null, wasForced: false, stillExpired: true, fromCache: false };
+      }
+      if (emailKey) {
+        unsavedCooldownByEmail.set(emailKey, { at: revalNow, ok: false });
+      }
+      const fresh = await requestUnsavedSummary(true);
+      if (startGen !== lifecycleGeneration) {
+        return { status: 'invalidated', summary: null, wasForced: true, stillExpired: false, fromCache: false };
+      }
+      if (!fresh) {
+        if (emailKey) unsavedCooldownByEmail.set(emailKey, { at: revalNow, ok: false });
+        return { status: 'failed', summary: null, wasForced: true, stillExpired: true, fromCache: false };
+      }
+      const doneNow = nowFn();
+      const stillExpired = hasExpiredQuotaBucket(fresh, doneNow);
+      if (emailKey) {
+        if (stillExpired) {
+          unsavedCooldownByEmail.set(emailKey, { at: doneNow, ok: true });
+        } else {
+          unsavedCooldownByEmail.delete(emailKey);
+        }
+      }
+      return { status: 'ok', summary: fresh, wasForced: true, stillExpired, fromCache: false };
+    }
+    const doneNow = nowFn();
+    const stillExpired = hasExpiredQuotaBucket(summary, doneNow);
+    if (forceRefresh && emailKey) {
+      if (stillExpired) {
+        unsavedCooldownByEmail.set(emailKey, { at: doneNow, ok: true });
+      } else {
+        unsavedCooldownByEmail.delete(emailKey);
+      }
+    }
+    return { status: 'ok', summary, wasForced: Boolean(forceRefresh), stillExpired, fromCache: false };
+  }
+
+  function persistQuotaAlertFromSummary({
+    settings,
+    lsUser,
+    accounts,
+    activeAccount,
+    summary,
+    activeEmail,
+    nowMs = nowFn(),
+  }) {
+    if (!summary?.groups?.length) return readQuotaAlertSnapshot(paths);
+    const activeAccountId = activeAccount?.id || '';
+    const sessionThresholds = resolveSessionThresholds(settings, activeAccountId, activeEmail);
+    const alert = evaluateQuotaAlert(summary, settings, { sessionThresholds, nowMs });
     let bestCandidate = null;
     if (alert.triggered) {
-      const usageById = quotaService.buildProjectedUsageMap(accounts, { activeAccountId, activeUsage: summary });
+      const usageById = quotaService.buildProjectedUsageMap(accounts, {
+        activeAccountId,
+        activeUsage: summary,
+        nowMs,
+      });
       bestCandidate = pickBestBackupAccount(accounts, usageById, {
         activeAccountId, activeEmail, thresholdPercent: settings.thresholdPercent,
       });
     }
     return writeQuotaAlertSnapshot(paths, {
+      updatedAt: new Date(nowMs).toISOString(),
       activeAccountId,
       activeMaskedEmail: maskEmail(activeEmail),
       activeTierName: lsUser.tierName || activeAccount?.tierName || '',
@@ -290,6 +631,184 @@ export async function createApp(options = {}) {
       settings,
       bestCandidate,
     });
+  }
+
+  async function executeConfirmedQuotaRefresh({
+    settings,
+    lsUser,
+    accounts,
+    activeAccount,
+    activeEmail,
+    forceRefresh = false,
+    syncSource = 'manual',
+    bestEffortAlert = false,
+  }) {
+    const startGen = lifecycleGeneration;
+    const requestStartSeq = ++alertCommitSeq;
+    const activeAccountId = activeAccount?.id || '';
+    const startWallMs = nowFn();
+    const startMonoMs = monotonicNowFn();
+    const postSleepOrLongIdle = isPostSleepOrLongIdle(startWallMs, startMonoMs);
+    if (postSleepOrLongIdle) {
+      pendingWakeForceRefresh = true;
+    }
+    const effectiveForce = Boolean(forceRefresh || postSleepOrLongIdle);
+
+    const initialFetch = await fetchActiveSummaryForAlert({
+      activeAccount,
+      activeEmail,
+      forceRefresh: effectiveForce,
+      syncSource,
+      persistSnapshot: false,
+    });
+    if (
+      startGen !== lifecycleGeneration ||
+      initialFetch.status === 'invalidated' ||
+      initialFetch.status === 'superseded'
+    ) {
+      return { ok: false, aborted: true, status: initialFetch.status, summary: null, alert: readQuotaAlertSnapshot(paths) };
+    }
+    if (initialFetch.status !== 'ok' || !initialFetch.summary?.groups?.length) {
+      return { ok: false, aborted: false, status: 'failed', summary: null, alert: readQuotaAlertSnapshot(paths) };
+    }
+
+    const afterInitialWallMs = nowFn();
+    const afterInitialMonoMs = monotonicNowFn();
+    const crossedSleepDuringInitial = detectSleepOrClockAnomaly(
+      startWallMs,
+      startMonoMs,
+      afterInitialWallMs,
+      afterInitialMonoMs
+    );
+    if (crossedSleepDuringInitial) {
+      pendingWakeForceRefresh = true;
+    }
+
+    let summary = initialFetch.summary;
+    let wasForced = initialFetch.wasForced;
+    let stillExpired = initialFetch.stillExpired || hasExpiredQuotaBucket(summary, afterInitialWallMs);
+    let markTrustedRefresh = !stillExpired && !crossedSleepDuringInitial;
+
+    if (!effectiveForce && !wasForced) {
+      const sessionThresholds = resolveSessionThresholds(settings, activeAccountId, activeEmail);
+      const initialAlert = evaluateQuotaAlert(summary, settings, { sessionThresholds });
+      const needsConfirm = initialAlert.triggered || stillExpired || crossedSleepDuringInitial;
+      if (needsConfirm) {
+        const confirmStartWall = nowFn();
+        const confirmStartMono = monotonicNowFn();
+        const confirmed = await fetchActiveSummaryForAlert({
+          activeAccount,
+          activeEmail,
+          forceRefresh: true,
+          syncSource,
+          persistSnapshot: false,
+        });
+        if (
+          startGen !== lifecycleGeneration ||
+          confirmed.status === 'invalidated' ||
+          confirmed.status === 'superseded'
+        ) {
+          quotaService.evictSummary?.(summary);
+          return { ok: false, aborted: true, status: confirmed.status, summary: null, alert: readQuotaAlertSnapshot(paths) };
+        }
+        const afterConfirmWall = nowFn();
+        const afterConfirmMono = monotonicNowFn();
+        const crossedSleepDuringConfirm = detectSleepOrClockAnomaly(
+          confirmStartWall,
+          confirmStartMono,
+          afterConfirmWall,
+          afterConfirmMono
+        );
+        if (crossedSleepDuringConfirm) {
+          pendingWakeForceRefresh = true;
+        }
+        const confirmValid =
+          confirmed.status === 'ok' &&
+          confirmed.summary?.groups?.length &&
+          !isMalformedConfirmResponse(initialAlert, confirmed.summary);
+        if (confirmValid && !crossedSleepDuringConfirm) {
+          summary = confirmed.summary;
+          wasForced = true;
+          stillExpired = confirmed.stillExpired || hasExpiredQuotaBucket(summary, afterConfirmWall);
+          markTrustedRefresh = !stillExpired;
+        } else {
+          if (confirmed.summary) {
+            quotaService.evictSummary?.(confirmed.summary);
+          }
+          if (activeAccount && !loadVault(paths, env).accounts.some((acc) => acc.id === activeAccount.id)) {
+            quotaService.evictSummary?.(summary);
+            return { ok: false, aborted: true, status: 'invalidated', summary: null, alert: readQuotaAlertSnapshot(paths) };
+          }
+          const failWallMs = nowFn();
+          const failMonoMs = monotonicNowFn();
+          const highRiskUntrustworthy =
+            hasExpiredTriggeredBucket(initialAlert, failWallMs) ||
+            hasExpiredQuotaBucket(summary, failWallMs) ||
+            postSleepOrLongIdle ||
+            crossedSleepDuringInitial ||
+            crossedSleepDuringConfirm ||
+            isPostSleepOrLongIdle(failWallMs, failMonoMs);
+          if (highRiskUntrustworthy) {
+            quotaService.evictSummary?.(summary);
+            return { ok: false, aborted: false, status: 'failed', summary: null, alert: readQuotaAlertSnapshot(paths) };
+          }
+          markTrustedRefresh = false;
+        }
+      }
+    } else if (crossedSleepDuringInitial) {
+      quotaService.evictSummary?.(summary);
+      return { ok: false, aborted: false, status: 'failed', summary: null, alert: readQuotaAlertSnapshot(paths) };
+    }
+
+    if (startGen !== lifecycleGeneration || requestStartSeq < lastCommittedAlertSeq) {
+      return { ok: false, aborted: true, status: 'superseded', summary: null, alert: readQuotaAlertSnapshot(paths) };
+    }
+    lastCommittedAlertSeq = requestStartSeq;
+
+    if (activeAccount) {
+      quotaService.commitQuotaSnapshot?.({
+        accountId: activeAccount.id,
+        tierName: activeAccount.tierName || lsUser.tierName || '',
+        summary,
+        syncSource,
+      });
+    }
+
+    const commitWallMs = nowFn();
+    const commitMonoMs = monotonicNowFn();
+    let written = null;
+    try {
+      written = persistQuotaAlertFromSummary({
+        settings,
+        lsUser,
+        accounts,
+        activeAccount,
+        summary,
+        activeEmail,
+        nowMs: commitWallMs,
+      });
+    } catch (err) {
+      if (!bestEffortAlert) throw err;
+    }
+
+    const crossedBeforeCommit = detectSleepOrClockAnomaly(startWallMs, startMonoMs, commitWallMs, commitMonoMs);
+    if (crossedBeforeCommit) {
+      pendingWakeForceRefresh = true;
+    } else if (markTrustedRefresh && !stillExpired) {
+      if (pendingWakeForceRefresh) {
+        if (wasForced) {
+          pendingWakeForceRefresh = false;
+          lastRefreshWallMs = commitWallMs;
+          lastRefreshMonoMs = commitMonoMs;
+        }
+      } else {
+        lastRefreshWallMs = commitWallMs;
+        lastRefreshMonoMs = commitMonoMs;
+      }
+    }
+
+    notifyQuotaEvent();
+    return { ok: true, aborted: false, status: 'ok', summary, alert: written };
   }
 
   async function buildStatePayload({ revealEmails = false, forceMemoryRefresh = false, updatedSettings } = {}) {
@@ -321,12 +840,14 @@ export async function createApp(options = {}) {
           settings, lsUser, activeEmail: effectiveActiveEmail, accounts,
         })
       : readQuotaAlertSnapshot(paths);
+    const usageSnapshots = buildLocalUsageSnapshots(accounts);
     let logs = [];
     try { logs = readRecentLogs(paths, 30); } catch {}
     return {
       ok: true,
       active: sanitizeActiveState(active, lsUser, { revealEmail: revealEmails }),
       accounts,
+      usageSnapshots,
       vaultKeySource: getVaultKeySource(paths, env),
       logs,
       settings,
@@ -336,6 +857,8 @@ export async function createApp(options = {}) {
       quotaAlert,
       lastSwitchResult: readLastSwitchResult(paths),
       switching: isSwitchLockActive(paths),
+      quotaEventEpoch,
+      quotaEventVersion,
     };
   }
 
@@ -350,20 +873,17 @@ export async function createApp(options = {}) {
       );
       const accounts = context?.accounts ?? listPublicAccounts(paths, activeEmail, { activeTierName: lsUser.tierName, env });
       const activeAccount = accounts.find((acc) => acc.isActive);
-      let summary;
-      const activeAccountId = activeAccount?.id || '';
-      if (activeAccount) {
-        const live = await quotaService.fetchActiveQuota({
-          accountId: activeAccountId, tierName: activeAccount.tierName, forceRefresh, syncSource,
-        });
-        summary = live?.usage;
-      } else {
-        const raw = await callLsRpcFn(env, 'RetrieveUserQuotaSummary', {
-          timeoutMs: 2500, body: forceRefresh ? { forceRefresh: true } : {},
-        });
-        summary = normalizeQuotaSummary(raw);
-      }
-      return persistQuotaAlertFromSummary({ settings, lsUser, accounts, activeAccount, summary, activeEmail });
+      const outcome = await executeConfirmedQuotaRefresh({
+        settings,
+        lsUser,
+        accounts,
+        activeAccount,
+        activeEmail,
+        forceRefresh,
+        syncSource,
+        bestEffortAlert: false,
+      });
+      return outcome.alert;
     }).catch(() => {
       console.error('[switcher] quota alert refresh failed');
       return readQuotaAlertSnapshot(paths);
@@ -371,29 +891,64 @@ export async function createApp(options = {}) {
     return pendingRefresh;
   }
 
-  if (options.watchTriggers !== false) {
+  function scheduleWatcherRetry() {
+    if (closed || watcherRetryTimer !== null) return;
+    watcherRetryTimer = setTimeout(() => {
+      watcherRetryTimer = null;
+      if (!closed && !watcherActive) startDataDirWatcher();
+    }, watcherRetryDelayMs);
+    watcherRetryTimer.unref?.();
+  }
+
+  function startDataDirWatcher() {
+    if (closed || watcherActive) return;
     try {
       ensureSecureDir(paths.dataDir);
       let lastRequestedAt = readQuotaRefreshTrigger(paths)?.requestedAt || '';
-      let lastRefreshMs = -Infinity;
-      triggerWatcher = watch(paths.dataDir, { persistent: false }, (_event, filename) => {
-        if (filename && filename !== 'quota-refresh-trigger.json') return;
-        clearTimeout(triggerDebounce);
-        triggerDebounce = setTimeout(() => {
-          const requestedAt = readQuotaRefreshTrigger(paths)?.requestedAt;
-          if (!requestedAt || requestedAt === lastRequestedAt) return;
-          lastRequestedAt = requestedAt;
-          const nowMs = Date.now();
-          if (nowMs - lastRefreshMs < minTriggerIntervalMs) return;
-          lastRefreshMs = nowMs;
-          void refreshQuotaAlertSnapshot({ forceRefresh: false, syncSource: 'hook_trigger' });
-        }, 200);
-        triggerDebounce.unref();
+      let lastTriggerMs = -Infinity;
+      const watcher = watch(paths.dataDir, { persistent: false }, (_event, filename) => {
+        if (closed) return;
+        if (!filename || filename === 'quota-refresh-trigger.json') {
+          clearTimeout(triggerDebounce);
+          triggerDebounce = setTimeout(() => {
+            const requestedAt = readQuotaRefreshTrigger(paths)?.requestedAt;
+            if (!requestedAt || requestedAt === lastRequestedAt) return;
+            lastRequestedAt = requestedAt;
+            const nowMs = nowFn();
+            if (nowMs >= lastTriggerMs && nowMs - lastTriggerMs < minTriggerIntervalMs) return;
+            lastTriggerMs = nowMs;
+            void refreshQuotaAlertSnapshot({ forceRefresh: false, syncSource: 'hook_trigger' });
+          }, 200);
+          triggerDebounce.unref?.();
+        }
+        if (!filename || filename === 'quota-snapshots.json') {
+          clearTimeout(snapshotDebounce);
+          snapshotDebounce = setTimeout(() => {
+            syncExternalSnapshotChange();
+          }, 150);
+          snapshotDebounce.unref?.();
+        }
       });
-      triggerWatcher.on('error', () => triggerWatcher.close());
+      triggerWatcher = watcher;
+      watcherActive = true;
+      watcher.on('error', () => {
+        if (triggerWatcher === watcher) triggerWatcher = null;
+        watcherActive = false;
+        try {
+          watcher.close();
+        } catch {
+          // Ignore close errors while recovering the watcher.
+        }
+        if (!closed) scheduleWatcherRetry();
+      });
     } catch {
-      // Manual refresh remains available when the data directory cannot be watched.
+      watcherActive = false;
+      if (!closed) scheduleWatcherRetry();
     }
+  }
+
+  if (options.watchTriggers !== false) {
+    startDataDirWatcher();
   }
 
   app.page('/', () => assetResponse('index.html', 'text/html; charset=utf-8'));
@@ -438,9 +993,10 @@ export async function createApp(options = {}) {
             // The credential file can still belong to the previous LS user.
             const activeEmail = normalizeEmail(lsUser.email) || (await readActiveTokenAsync(paths, env, tokenStoreOpts)).email;
             if (listPublicAccounts(paths, activeEmail, { env }).some((acc) => acc.id === saved.id && acc.isActive)) {
-              await quotaService.fetchActiveQuota({
+              const captured = await quotaService.fetchActiveQuota({
                 accountId: saved.id, tierName: lsUser.tierName, syncSource: 'capture', forceRefresh: true,
               });
+              if (captured) notifyQuotaEvent();
             }
           } catch {
             // The account has already been saved.
@@ -532,33 +1088,56 @@ export async function createApp(options = {}) {
       const blocked = requireSecurityGate(usageLimit);
       if (blocked) return blocked;
       try {
+        const id = data?.id;
+        if (typeof id !== 'string' || !UUID_RE.test(id)) throw new Error('INVALID_ACCOUNT_ID');
         // A known inactive account can be projected without probing the LS.
         // Recheck identity before attributing a live summary to any account.
         const active = await readActiveTokenAsync(paths, env, tokenStoreOpts);
         const activeId = stateIdentity && stateIdentity.tokenEmail === active.email
           ? stateIdentity.activeId
           : active.email && listPublicAccounts(paths, active.email, { env }).find(a => a.isActive)?.id;
-        const lsUser = activeId && activeId === data?.id ? await getUserStatus() : null;
+        const lsUser = activeId && activeId === id ? await getUserStatus() : null;
         const effectiveActiveEmail = normalizeEmail((lsUser?.lsConnected ? lsUser.email : '') || active.email);
-        const result = await quotaService.getAccountUsage({
-          id: data?.id,
-          activeEmail: effectiveActiveEmail,
-          tierName: lsUser?.tierName,
-          lsConnected: Boolean(lsUser?.lsConnected),
-          forceRefresh: Boolean(data?.forceRefresh),
-        });
-        if (result?.source === 'live' && lsUser?.lsConnected && result?.usage?.groups?.length) {
-          try {
+
+        if (lsUser?.lsConnected) {
+          const accounts = listPublicAccounts(paths, effectiveActiveEmail, { activeTierName: lsUser.tierName, env });
+          const targetAccount = accounts.find((acc) => acc.id === id);
+          if (!targetAccount) throw new Error('ACCOUNT_NOT_FOUND');
+          if (targetAccount.isActive) {
             const settings = loadGuardSettings(paths);
-            const accounts = listPublicAccounts(paths, effectiveActiveEmail, { activeTierName: lsUser.tierName, env });
-            const activeAccount = accounts.find((acc) => acc.isActive);
-            if (activeAccount && activeAccount.id === data?.id) {
-              persistQuotaAlertFromSummary({ settings, lsUser, accounts, activeAccount, summary: result.usage, activeEmail: effectiveActiveEmail });
+            const outcome = await executeConfirmedQuotaRefresh({
+              settings,
+              lsUser,
+              accounts,
+              activeAccount: targetAccount,
+              activeEmail: effectiveActiveEmail,
+              forceRefresh: Boolean(data?.forceRefresh),
+              syncSource: 'ui',
+              bestEffortAlert: true,
+            });
+            if (outcome.ok && outcome.summary) {
+              return jsonResponse({
+                ok: true,
+                id: targetAccount.id,
+                usage: outcome.summary,
+                tierName: targetAccount.tierName || lsUser.tierName || '',
+                source: 'live',
+                capturedAt: outcome.summary.fetchedAt,
+                isStale: false,
+                estimatedAnyReset: false,
+                hasSnapshot: true,
+              });
             }
-          } catch {
-            // Alert persistence is best-effort.
           }
         }
+
+        const result = await quotaService.getAccountUsage({
+          id,
+          activeEmail: effectiveActiveEmail,
+          tierName: lsUser?.tierName,
+          lsConnected: false,
+          forceRefresh: Boolean(data?.forceRefresh),
+        });
         return jsonResponse({ ok: true, ...result });
       } catch (err) {
         const mapped = mapError(err);
@@ -596,8 +1175,9 @@ export async function createApp(options = {}) {
       if (blocked) return blocked;
       try {
         removeAccount(paths, { id: data?.id, env });
-        quotaService.invalidateCache();
+        bumpLifecycleGeneration();
         deleteQuotaSnapshot(paths, data?.id);
+        notifyQuotaEvent();
         const state = await buildStatePayload({ revealEmails: Boolean(data?.revealEmails) });
         return jsonResponse({ ...state, message: '已从本机密钥库移除该账号' });
       } catch (err) {
@@ -692,7 +1272,7 @@ export async function createApp(options = {}) {
       await spawnWorker(job.jobPath, paths.dataDir, { ...env, SWITCHER_SWITCH_LOCK_TOKEN: lockToken });
       dispatched = true;
       stateIdentity = null;
-      quotaService.invalidateCache();
+      bumpLifecycleGeneration();
 
       let message = '正在重启 Antigravity 以应用插件更新，\n窗口将在数秒后自动重开…';
       if (mode === 'switch') {
@@ -823,14 +1403,82 @@ export async function createApp(options = {}) {
     'POST'
   );
 
+  app.api(
+    '/api/quota/events',
+    async (data) => {
+      const blocked = requireSecurityGate(eventsLimit);
+      if (blocked) return blocked;
+      try {
+        const rawSince = data?.sinceVersion;
+        const sinceVersion =
+          typeof rawSince === 'number' && Number.isInteger(rawSince) && rawSince >= 0 ? rawSince : 0;
+        const rawSinceEpoch = data?.sinceEpoch;
+        const sinceEpoch = typeof rawSinceEpoch === 'string' ? rawSinceEpoch : '';
+        const rawTimeout = data?.timeoutMs;
+        const waitMs = typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
+          ? Math.min(quotaEventDefaultTimeoutMs, Math.max(50, Math.floor(rawTimeout)))
+          : quotaEventDefaultTimeoutMs;
+        if (!closed && !watcherActive) syncExternalSnapshotChange();
+        if (closed) return jsonResponse(buildQuotaEventPayload(false));
+        const epochMismatch = Boolean(sinceEpoch && sinceEpoch !== quotaEventEpoch);
+        const cursorMismatch = sinceVersion > quotaEventVersion;
+        if (epochMismatch || cursorMismatch || quotaEventVersion > sinceVersion) {
+          return jsonResponse(buildQuotaEventPayload(true));
+        }
+        while (quotaEventWaiters.size >= quotaEventMaxWaiters) {
+          const oldest = quotaEventWaiters.values().next().value;
+          if (!oldest) break;
+          quotaEventWaiters.delete(oldest);
+          clearTimeout(oldest.timer);
+          oldest.resolve(buildQuotaEventPayload(false));
+        }
+        const payload = await new Promise((resolve) => {
+          const waiter = {
+            timer: null,
+            resolve: (value) => resolve(value),
+          };
+          waiter.timer = setTimeout(() => {
+            if (!quotaEventWaiters.delete(waiter)) return;
+            resolve(buildQuotaEventPayload(false));
+          }, waitMs);
+          waiter.timer.unref?.();
+          quotaEventWaiters.add(waiter);
+        });
+        return jsonResponse(payload);
+      } catch (err) {
+        const mapped = mapError(err);
+        return jsonResponse({ error: mapped.error }, mapped.status);
+      }
+    },
+    'POST'
+  );
+
   return {
     app,
     paths,
     refreshQuotaAlert: refreshQuotaAlertSnapshot,
     start: () => app.run(),
     close: async () => {
-      triggerWatcher?.close();
+      closed = true;
+      watcherActive = false;
+      if (watcherRetryTimer !== null) {
+        clearTimeout(watcherRetryTimer);
+        watcherRetryTimer = null;
+      }
+      try {
+        triggerWatcher?.close();
+      } catch {
+        // Ignore watcher close failure during shutdown.
+      }
+      triggerWatcher = null;
       clearTimeout(triggerDebounce);
+      clearTimeout(snapshotDebounce);
+      const waiters = Array.from(quotaEventWaiters);
+      quotaEventWaiters.clear();
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(buildQuotaEventPayload(false));
+      }
       await pendingRefresh;
       await app.close();
     },
