@@ -2651,6 +2651,7 @@ test('filesystem trigger refreshes quota, throttles a second write, and accepts 
     }
     assert.fail('Timed out waiting for quota alert level ' + level);
   };
+  await new Promise(resolve => setTimeout(resolve, 50));
   trigger();
   await waitForLevel('hard');
   assert.equal(loadQuotaSnapshots(paths).accounts[active.id].syncSource, 'hook_trigger');

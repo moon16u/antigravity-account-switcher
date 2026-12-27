@@ -1441,7 +1441,6 @@ export async function createApp(options = {}) {
             if (!quotaEventWaiters.delete(waiter)) return;
             resolve(buildQuotaEventPayload(false));
           }, waitMs);
-          waiter.timer.unref?.();
           quotaEventWaiters.add(waiter);
         });
         return jsonResponse(payload);
