@@ -6,6 +6,19 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.8] - 2026-12-31
+
+### Fixed
+
+- **Node 20 long-poll timer lifetime & macOS filesystem watcher test stability** (`sidecars/switcher/main.mjs`, `sidecars/switcher/test/quota-events.test.mjs`, `sidecars/switcher/test/switcher.test.mjs`):
+  - Kept active `POST /api/quota/events` waiter timeouts referenced during an in-flight request (already cleared explicitly on notification, eviction, timeout, and `close()`), preventing premature Node 20 event-loop termination when running in-memory Sidecar tests.
+  - Cleared timeout handles properly in `quota-events.test.mjs` (`withTimeout`) and added a short watcher warm-up pause before the first trigger write in `switcher.test.mjs` to eliminate macOS FSEvents startup races.
+
+### CI & Release Automation
+
+- **CI-gated GitHub Release workflow** (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):
+  - Enabled `workflow_call` on `ci.yml` and added a tag-triggered `release.yml` workflow (`v*`) that verifies tag format, `origin/main` ancestry, `plugin.json` / `scripts/mcp-server.mjs` version sync, and bilingual changelog sections, then requires all 6 CI matrix jobs (`ubuntu` / `windows` / `macos` × Node `20` / `24`, including Node 24 `--use-env-proxy`) to pass before automatically publishing the GitHub Release.
+
 ## [0.8.7] - 2026-12-27
 
 ### Added

@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    name: Verify release tag & metadata
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag format, main ancestry, version sync, and changelogs
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag format: $RELEASE_TAG (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "Release tag $RELEASE_TAG ($(git rev-parse --short HEAD)) is not an ancestor of origin/main." >&2
+            exit 1
+          fi
+
+          node --input-type=module - <<'EOF'
+          import { readFileSync } from 'node:fs';
+
+          const tag = process.env.RELEASE_TAG || '';
+          const version = tag.slice(1);
+          const pluginVersion = JSON.parse(readFileSync('plugin.json', 'utf8')).version;
+          const mcpSource = readFileSync('scripts/mcp-server.mjs', 'utf8');
+          const mcpVersion = /const\s+SERVER_VERSION\s*=\s*['"]([^'"]+)['"]/.exec(mcpSource)?.[1];
+
+          if (pluginVersion !== version || mcpVersion !== version) {
+            throw new Error(`Tag/version mismatch: tag=${tag}, plugin.json=${pluginVersion}, mcp-server.mjs=${mcpVersion}`);
+          }
+
+          function extractSection(filePath, ver) {
+            const text = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+            const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const startRe = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n`, 'm');
+            const startMatch = startRe.exec(text);
+            if (!startMatch) {
+              throw new Error(`Missing changelog section [${ver}] in ${filePath}`);
+            }
+            const rest = text.slice(startMatch.index + startMatch[0].length);
+            const nextIdx = rest.search(/^## \[/m);
+            const body = (nextIdx >= 0 ? rest.slice(0, nextIdx) : rest).trim();
+            if (!body) {
+              throw new Error(`Empty changelog section [${ver}] in ${filePath}`);
+            }
+            return body;
+          }
+
+          extractSection('CHANGELOG.md', version);
+          extractSection('CHANGELOG.zh-CN.md', version);
+          console.log(`Release metadata OK for ${tag}`);
+          EOF
+
+  ci:
+    name: Full CI Matrix Gate
+    needs: verify-tag
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify-tag, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v5
+
+      - name: Build bilingual release notes and publish release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; skipping."
+            exit 0
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+
+          node --input-type=module - "$NOTES_FILE" <<'EOF'
+          import { readFileSync, writeFileSync } from 'node:fs';
+
+          const outPath = process.argv[2];
+          const version = (process.env.RELEASE_TAG || '').slice(1);
+          const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+          function extractSection(filePath) {
+            const text = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+            const startRe = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n`, 'm');
+            const startMatch = startRe.exec(text);
+            if (!startMatch) {
+              throw new Error(`Missing section [${version}] in ${filePath}`);
+            }
+            const rest = text.slice(startMatch.index + startMatch[0].length);
+            const nextIdx = rest.search(/^## \[/m);
+            const body = (nextIdx >= 0 ? rest.slice(0, nextIdx) : rest).trim();
+            if (!body) {
+              throw new Error(`Empty section [${version}] in ${filePath}`);
+            }
+            return body;
+          }
+
+          const enBody = extractSection('CHANGELOG.md');
+          const zhBody = extractSection('CHANGELOG.zh-CN.md');
+          const notes = `${enBody}\n\n---\n\n## 中文说明\n\n${zhBody}\n`;
+          writeFileSync(outPath, notes, 'utf8');
+          EOF
+
+          gh release create "$RELEASE_TAG" \
+            --title "$RELEASE_TAG" \
+            --verify-tag \
+            --notes-file "$NOTES_FILE"

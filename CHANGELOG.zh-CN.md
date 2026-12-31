@@ -6,6 +6,19 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.8] - 2026-12-31
+
+### 修复
+
+- **修复 Node 20 长轮询定时器提前释放与 macOS 文件监听测试启动竞态**（`sidecars/switcher/main.mjs`、`sidecars/switcher/test/quota-events.test.mjs`、`sidecars/switcher/test/switcher.test.mjs`）：
+  - 保留 `POST /api/quota/events` 在途长轮询超时定时器的事件循环引用（该定时器在唤醒、驱逐、超时与 `close()` 时均会立即清理），修复 Node 20 运行内存 Sidecar 测试时事件循环提前退出导致的失败。
+  - 修复 `quota-events.test.mjs` 中 `withTimeout` 定时器的清理逻辑，并在 `switcher.test.mjs` 首次写触发文件前补充短暂的 watcher 注册缓冲，消除 macOS FSEvents 启动竞态。
+
+### CI 与发版流程
+
+- **新增 CI 门禁自动发布工作流**（`.github/workflows/ci.yml`、`.github/workflows/release.yml`）：
+  - 为 `ci.yml` 开放 `workflow_call` 复用，并新增由 `v*` 标签触发的 `release.yml`：自动校验标签格式、提交是否属于 `origin/main`、`plugin.json` 与 `scripts/mcp-server.mjs` 版本一致性及双语更新日志章节，**必须等 6 矩阵全套 CI（`ubuntu` / `windows` / `macos` × Node `20` / `24` 含 `--use-env-proxy`）全部绿灯通过后**，才自动发布正式 GitHub Release，彻底避免未过 CI 的版本提前流出。
+
 ## [0.8.7] - 2026-12-27
 
 ### 新增
