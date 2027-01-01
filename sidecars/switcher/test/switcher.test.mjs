@@ -2860,8 +2860,11 @@ test('account usage uses a native anchored popover with a single borderless buck
   assert.match(js, /className = 'usage-popover'/);
   assert.match(js, /`usage-popover-\$\{id\}`/);
   assert.match(js, /\.dataset\.accountId = id/);
-  assert.match(js, /setAttribute\('popover', 'hint'\)/);
-  for (const attr of ['interestfor', 'popovertarget', 'aria-controls']) {
+  assert.match(js, /setAttribute\('popover', 'auto'\)/);
+  const usageToggle = js.match(/\busage-toggle-btn\b[\s\S]*?\.append\(button, popover\)/);
+  assert.ok(usageToggle);
+  assert.doesNotMatch(usageToggle[0], /button\.setAttribute\(['"]interestfor['"]/);
+  for (const attr of ['popovertarget', 'aria-controls']) {
     assert.match(js, new RegExp(`setAttribute\\('${attr}', popover\\.id\\)`));
   }
   assert.match(js, /createIcon\('gauge'\)/);

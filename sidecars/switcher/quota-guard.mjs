@@ -483,10 +483,26 @@ export async function discoverLiveHub(
   const excludeSet = new Set(Array.from(excludePids || [], Number));
   const skipSet = new Set(Array.from(skipPids || [], Number));
   const excludeKeySet = new Set(Array.from(excludeHubKeys || [], (k) => String(k || '').trim()).filter(Boolean));
-  const probe = async (probeEnv) => {
+  const probeLimit = Math.max(200, Math.min(450, Math.ceil(timeoutMs / 3)));
+  const probe = async (probeEnv, limit = probeLimit) => {
     const remaining = deadline - Date.now();
     if (remaining <= 0 || signal?.aborted) return null;
-    return rpcFn(probeEnv, 'GetUserStatus', { timeoutMs: remaining, signal }).catch(() => null);
+    const budget = Math.min(remaining, limit);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, budget);
+    try {
+      return await Promise.race([
+        new Promise(resolve => controller.signal.addEventListener('abort', () => resolve(null), { once: true })),
+        rpcFn(probeEnv, 'GetUserStatus', { timeoutMs: budget, signal: controller.signal }),
+      ]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    }
   };
   const directAddr = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const directCsrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
@@ -510,11 +526,27 @@ export async function discoverLiveHub(
           lsVersion: String(env?.ANTIGRAVITY_LS_VERSION || hub?.lsVersion || ''),
           ...(hub?.hubKey ? { hubKey: hub.hubKey } : {}),
           userStatus: directRes.userStatus || null,
+          statusPayload: directRes,
         };
       }
     }
   }
 
+  let slowCandidate;
+  async function probeCandidate(candidate, limit) {
+    const probeEnv = {
+      ...env,
+      ANTIGRAVITY_LS_ADDRESS: candidate.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: candidate.csrfToken,
+    };
+    const started = Date.now();
+    const res = await probe(probeEnv, limit);
+    if (res && typeof res === 'object') {
+      return { ...candidate, userStatus: res.userStatus || null, statusPayload: res };
+    }
+    if (!slowCandidate && Date.now() - started >= limit) slowCandidate = candidate;
+    return null;
+  }
   for (const { hubKey, pid, csrfToken, lsVersion, addresses } of hubs ?? readDaemonHubCandidates(env, appDataDir)) {
     if (Date.now() >= deadline || signal?.aborted) break;
     if (!csrfToken || skipSet.has(pid) || (hubKey && excludeKeySet.has(hubKey)) || !isPidAliveFn(pid)) continue;
@@ -524,24 +556,15 @@ export async function discoverLiveHub(
     const isFreshHubFile = Boolean(hubKey && excludeKeySet.size > 0 && !excludeKeySet.has(hubKey));
     if (excludeSet.has(pid) && !isFreshHubFile) continue;
     for (const lsAddress of addresses) {
-      const probeEnv = {
-        ...env,
-        ANTIGRAVITY_LS_ADDRESS: lsAddress,
-        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
-      };
-      const res = await probe(probeEnv);
-      if (res && typeof res === 'object') {
-        return {
-          lsAddress,
-          csrfToken,
-          pid,
-          lsVersion,
-          ...(hubKey ? { hubKey } : {}),
-          userStatus: res.userStatus || null,
-        };
-      }
+      if (signal?.aborted || Date.now() >= deadline) return null;
+      const live = await probeCandidate({ lsAddress, csrfToken, pid, lsVersion, hubKey }, probeLimit);
+      if (live) return live;
     }
   }
 
+  // Give the newest slow candidate the unused budget after checking other addresses.
+  if (slowCandidate && !signal?.aborted && Date.now() < deadline) {
+    return probeCandidate(slowCandidate, deadline - Date.now());
+  }
   return null;
 }

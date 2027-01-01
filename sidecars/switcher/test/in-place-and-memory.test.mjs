@@ -261,12 +261,12 @@ test('new-login leaves an unattributed PID alone and waits for a confirmed signe
   assert.equal(existsSync(paths.tokenPath), false);
 });
 
-test('auto-resume verifies account status over RPC and tries other Hubs on the same pass', async (t) => {
+test('auto-resume verifies Hubs without discovery status over RPC and tries others on the same pass', async (t) => {
   const { env, paths } = sandbox(t);
   const previousHub = hub(701, 'previous');
-  const wrongHub = { ...hub(702, 'wrong'), userStatus: { email: 'new@example.com' } };
+  const wrongHub = hub(702, 'wrong');
   const blankHub = hub(703, 'blank');
-  const targetHub = { ...hub(704, 'target'), userStatus: { email: 'old@example.com' } };
+  const targetHub = hub(704, 'target');
   const candidates = [previousHub, wrongHub, blankHub, targetHub];
   const exclusions = [];
   const verifiedAddresses = [];

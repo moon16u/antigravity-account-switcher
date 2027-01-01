@@ -4,10 +4,10 @@
 
 [![CI](https://github.com/moon16u/antigravity-account-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/moon16u/antigravity-account-switcher/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-339933)
+![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D%2020-339933)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)
 
-适用于 **Google Antigravity 2.0** 的跨平台原生侧栏插件（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），采用**低风险、本地优先架构**：官方原生 Google 登录、AES-256-GCM 本地加密存储、本地配额快照与重置倒计时推算，以及面向 Windows、WSL2、Linux 与 macOS 的安全切号重启守护。基于 **Node.js >= 18** 开发，**零外部 npm 依赖**、**零远端 Google API 请求**、**零空闲后台轮询**。
+适用于 **Google Antigravity 2.0** 的跨平台原生侧栏插件（`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），采用**低风险、本地优先架构**：官方原生 Google 登录、AES-256-GCM 本地加密存储、本地配额快照与重置倒计时推算，以及面向 Windows、WSL2、Linux 与 macOS 的安全切号重启守护。基于 **Node.js >= 20** 开发，**零外部 npm 依赖**、**零远端 Google API 请求**、**零空闲后台轮询**。
 
 > [!IMPORTANT]
 > **旧版升级提醒（`v0.2.x / v0.3.x` → `v0.4.0`）**：`v0.4.0` 已切换为本地优先的低风险架构（移除远端接口直连、二进制提取与 60 秒后台轮询）。如果你此前安装过旧版本，建议尽快在插件目录执行 `git pull` 并重启 Antigravity。
@@ -52,7 +52,7 @@
   - **切号前活跃任务护栏**：自动检测运行中的对话、后台任务、活跃终端与用户子进程，有任务运行时暂停并给出「重新检查并切换」「取消」与记入审计日志（`FORCE_SWITCH_REQUESTED`）的「仍要强制切换」。
 - **事件驱动低额度提醒、MCP 工具与「Agent 自主切号」硬权限门禁**：
   - **随对话周期触发**：`PostInvocation` Hook（`hooks.json` → `scripts/quota-hook.mjs`）写入节流触发文件，Sidecar 通过 `fs.watch` 监听并结合跨休眠首刷与预警前强刷复核更新 `quota-alert.json`，空闲挂机严格零请求。`PreInvocation` Hook 毫秒级读取本地快照，按 `resetTime` 实时剔除已过重置点的过期桶后分级去重注入提醒（**`soft`** 软性收尾提醒 → **`hard`** 硬下限提醒）。
-  - **内置零依赖 stdio MCP 服务（`0.8.8`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
+  - **内置零依赖 stdio MCP 服务（`0.8.9`）与 `/switch-account` 技能**：提供 `get_switcher_status`、`list_accounts`、`get_quota`（活跃账号实时本地 RPC，非活跃账号本地快照推算）与 `switch_account`（`pickBest: true` 基于本地快照挑选最优备用号，无快照时回退至最久未用备用号）。
   - **「Agent 自主切号」硬权限开关（默认关闭）**：
     - **关闭时**：Agent 仅具备**只读权限**（查询状态、额度与提醒）；MCP 服务层对 `switch_account` 执行 fail-closed 硬拒绝并返回 `AGENT_SWITCH_DISABLED`，「**动态阈值区间**」与「**切号后自动续跑**」同步置灰，手动提醒严格按所选「**低额度提醒阈值**」触发。
     - **开启时**：授权 Agent 在低额度硬下限或用户指令下自主切号（仍受活跃任务护栏约束），并可独立开启会话动态浮动阈值（`dynamicThresholdEnabled`）与「**切号后自动续跑**」（新后端就绪后自动唤醒当前会话，若检测到 Antigravity 原生重启续跑已接管则跳过补发，避免双触发）。
@@ -75,7 +75,7 @@
 
 ## 运行要求
 
-- **Node.js >= 18**（需位于 Antigravity `language_server` 可见的 `PATH` 中）。
+- **Node.js >= 20**（需位于 Antigravity `language_server` 可见的 `PATH` 中）。
 - **零外部依赖**：无需执行 `npm install`。
 
 > **Unix（WSL2 / macOS / Linux）`PATH` 提示：**
@@ -159,8 +159,8 @@
 
 ## 仓库结构
 
-- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.8`）
-- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.8`）
+- `plugin.json` — 插件清单（`antigravity-account-switcher`，`0.8.9`）
+- `mcp_config.json` / `scripts/mcp-server.mjs` — 内置零依赖 stdio MCP 服务（`0.8.9`）
 - `hooks.json` / `scripts/quota-hook.mjs` — 轻量事件驱动 `PreInvocation` / `PostInvocation` Hook
 - `skills/switch-account/SKILL.md` — 面向 Agent 的 `/switch-account` 技能工作流
 - `sidecars/switcher/main.mjs` — Sidecar HTTP 服务、`fs.watch` 触发刷新、安全门禁与限流
@@ -175,7 +175,7 @@
 - `sidecars/switcher/switcher-worker.mjs` — 脱离进程树的独立切号、原生登录与自动续跑执行器（含休眠保留的原地重载路径）
 - `sidecars/switcher/updater.mjs` — 纯手动 GitHub Release 检查与更新模块（支持 Git 快进与纯 Node USTAR/PAX 归档校验、白名单重定向及原子写入）
 - `sidecars/switcher/public/` — 侧栏 Web UI（`index.html`、`app.js`、`styles.css` 及离线 `fonts/GoogleSans-Latin.woff2`，`OFL-1.1`）
-- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `227` 项，覆盖 `in-place-and-memory.test.mjs`、`keyring-relaunch-and-hardening.test.mjs`、`mcp-and-hook.test.mjs`、`quota-events.test.mjs`、`quota-freshness.test.mjs`、`relaunch-args.test.mjs`、`switcher.test.mjs`、`ui-persistent-usage.test.mjs` 与 `updater-and-resume.test.mjs`）
+- `sidecars/switcher/test/` — 全隔离单元与集成测试套件（共 `240` 项，覆盖 `in-place-and-memory.test.mjs`、`keyring-relaunch-and-hardening.test.mjs`、`mcp-and-hook.test.mjs`、`quota-events.test.mjs`、`quota-freshness.test.mjs`、`relaunch-args.test.mjs`、`switcher.test.mjs`、`ui-persistent-usage.test.mjs` 与 `updater-and-resume.test.mjs`）
 - `CHANGELOG.md` / `CHANGELOG.zh-CN.md` — 中英文双语更新日志
 
 ## 运行测试

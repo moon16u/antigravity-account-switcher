@@ -4,6 +4,7 @@
   const LANG_STORAGE_KEY = 'ag-switcher-lang';
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const USAGE_EXPAND_REFRESH_MS = 10_000;
+  const timeFormatters = new Map();
   const SWITCH_MEMORY_MAX_AGE_MS = 5_000;
   const SWITCH_RESULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const QUOTA_EVENTS_BACKOFF_MIN_MS = 2_000;
@@ -44,6 +45,7 @@
       lsOffline: '离线模式',
       langBtnText: 'EN',
       langBtnTitle: 'Switch to English',
+      dismissNotice: '关闭提示',
       revealShowTitle: '显示完整邮箱',
       revealHideTitle: '隐藏完整邮箱',
       refreshTitle: '刷新状态',
@@ -206,6 +208,7 @@
       lsOffline: 'Offline',
       langBtnText: '中',
       langBtnTitle: '切换为中文',
+      dismissNotice: 'Dismiss notification',
       revealShowTitle: 'Show full email',
       revealHideTitle: 'Hide full email',
       refreshTitle: 'Refresh status',
@@ -404,8 +407,7 @@
   let guardSaveQueue = Promise.resolve();
   let confirmMemoryRefresh = null;
   let switchStateTimer = null;
-  let dialogOpener = null;
-  let suppressDialogCloseRestore = false;
+  let dialogOpenerId = null;
   let initialActiveUsageFetched = false;
   const usageInFlightById = {}; // { [id]: { promise, forceRefresh, seq, startedAsActive } }
   const usageReqSeqById = {}; // { [id]: number }
@@ -465,6 +467,8 @@
     } else if (name === 'refresh') {
       addPath('M13.5 8a5.5 5.5 0 1 1-1.35-3.6');
       addPath('M13.5 2.75v2.75h-2.75');
+    } else if (name === 'close') {
+      addPath('M4 4l8 8M12 4l-8 8');
     } else if (name === 'edit') {
       addPath('M11.3 2.5l2.2 2.2-7.8 7.8-2.7.5.5-2.7 7.8-7.8Z');
     } else if (name === 'trash') {
@@ -514,19 +518,24 @@
       state.noticeTimer = null;
     }
     const box = el('notice');
+    const message = el('notice-message');
+    const hasChildMsg = Boolean(message && typeof box?.contains === 'function' && box.contains(message));
+    const target = hasChildMsg ? message : box;
     box.setAttribute('role', kind === 'err' ? 'alert' : 'status');
     box.setAttribute('aria-live', kind === 'err' ? 'assertive' : 'polite');
     if (!text) {
+      const restoreFocus = box.contains?.(document.activeElement);
       box.className = 'notice hidden';
-      box.textContent = '';
+      target.textContent = '';
+      if (restoreFocus) focusPanelAction();
       return;
     }
     box.className = `notice notice-${kind}`;
-    box.textContent = text;
+    target.textContent = text;
     if (autoHideMs > 0 && typeof setTimeout === 'function') {
       state.noticeTimer = setTimeout(() => {
         state.noticeTimer = null;
-        if (el('notice').textContent === text) {
+        if (target.textContent === text) {
           showNotice('');
         }
       }, autoHideMs);
@@ -538,14 +547,17 @@
     const ts = Date.parse(iso);
     if (!Number.isFinite(ts)) return '';
     const locale = state.lang === 'en' ? 'en-US' : 'zh-CN';
-    return new Date(ts).toLocaleString(locale, {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
+    if (!timeFormatters.has(locale)) {
+      timeFormatters.set(locale, new Intl.DateTimeFormat(locale, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }));
+    }
+    return timeFormatters.get(locale).format(ts);
   }
 
   function formatMemorySize(mb) {
@@ -1101,7 +1113,9 @@
     const langBtn = el('toggle-lang-btn');
     langBtn.textContent = t('langBtnText');
     langBtn.title = t('langBtnTitle');
-    langBtn.setAttribute('aria-label', t('langBtnTitle'));
+    langBtn.setAttribute('lang', state.lang === 'zh' ? 'en' : 'zh-CN');
+    langBtn.setAttribute('aria-label', `${langBtn.textContent} — ${langBtn.title}`);
+    el('notice-dismiss')?.setAttribute('aria-label', t('dismissNotice'));
 
     const revealBtn = el('toggle-reveal-btn');
     const revealLabel = state.revealEmails ? t('revealHideTitle') : t('revealShowTitle');
@@ -1224,38 +1238,21 @@
     return dialog.open || dialog.hasAttribute('open');
   }
 
-  function captureDialogOpener(dialog) {
-    const active = document.activeElement;
-    if (!active || active === document.body || active === document.documentElement || active === dialog) return;
-    if (typeof active.focus !== 'function' || !active.isConnected || dialog.contains(active)) return;
-    dialogOpener = active;
+  function focusControl(id) {
+    const control = el(id);
+    if (!control || control.disabled || control.hidden || control.classList.contains('hidden')) return false;
+    control.focus({ preventScroll: true });
+    return document.activeElement === control;
   }
 
-  function restoreDialogFocus() {
-    const opener = dialogOpener;
-    dialogOpener = null;
-    if (opener && opener.isConnected && typeof opener.focus === 'function') {
-      opener.focus({ preventScroll: true });
-      return true;
-    }
-    return false;
+  function focusPanelAction() {
+    ['smart-switch-btn', 'add-account-btn', 'refresh-btn', 'toggle-reveal-btn'].some(focusControl);
   }
 
   function cancelConfirmation() {
     if (!state.confirm || state.busy) return;
-    const { type, id } = state.confirm;
     state.confirm = null;
-    suppressDialogCloseRestore = true;
-    try {
-      render();
-    } finally {
-      suppressDialogCloseRestore = false;
-    }
-    if (restoreDialogFocus()) return;
-    const triggerId = type === 'new-login' ? 'add-account-btn'
-      : type === 'smart-switch' ? 'smart-switch-btn'
-        : `confirm-${type}-${id}`;
-    el(triggerId)?.focus?.({ preventScroll: true });
+    render();
   }
 
   function formatSmartSwitchQuota(candidate) {
@@ -1291,6 +1288,10 @@
       }
       title.textContent = '';
       content.replaceChildren();
+      if (dialogOpenerId) {
+        if (!focusControl(dialogOpenerId) && !focusControl('add-account-btn')) focusPanelAction();
+        dialogOpenerId = null;
+      }
       return;
     }
 
@@ -1353,7 +1354,10 @@
 
     dialog.setAttribute('aria-describedby', 'confirm-dialog-message');
     if (!isOpen) {
-      captureDialogOpener(dialog);
+      // Row controls are rebuilt while the dialog is open. Resolve the opener by ID on close.
+      dialogOpenerId = isNewLogin ? 'add-account-btn'
+        : isSmartSwitch ? 'smart-switch-btn'
+          : isRestart ? 'guard-update-btn' : `confirm-${type}-${id}`;
       if (typeof dialog.showModal === 'function') dialog.showModal();
       else {
         dialog.setAttribute('open', '');
@@ -1472,12 +1476,12 @@
     popover.id = `usage-popover-${id}`;
     popover.dataset.accountId = id;
     popover.tabIndex = -1;
-    popover.setAttribute('popover', 'hint');
+    popover.setAttribute('popover', 'auto');
 
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'usage-toggle-btn';
-    button.setAttribute('interestfor', popover.id);
+    button.id = `usage-toggle-${id}`;
     button.setAttribute('popovertarget', popover.id);
     button.setAttribute('aria-controls', popover.id);
     button.setAttribute('aria-expanded', 'false');
@@ -1491,9 +1495,12 @@
     trail.className = 'usage-toggle-trail';
     const inlineSummary = document.createElement('span');
     inlineSummary.className = 'usage-inline-summary';
+    inlineSummary.id = `usage-summary-${id}`;
+    button.setAttribute('aria-describedby', inlineSummary.id);
     trail.append(inlineSummary, createIcon('chevron-right'));
     button.append(buttonMain, trail);
     bar.append(button, popover);
+    bindUsagePreview(button, popover);
     return bar;
   }
 
@@ -1578,22 +1585,29 @@
         switching
       );
       switchBtn.id = `confirm-switch-${acc.id}`;
+      switchBtn.setAttribute('aria-label', `${t('confirmSwitchTitle')} ${nameEl.textContent}`);
       switchBtn.setAttribute('aria-haspopup', 'dialog');
       actions.appendChild(switchBtn);
     }
-    actions.appendChild(
-      createIconButton(
-        'edit',
-        'btn btn-icon',
-        () => {
-          state.rename = { id: acc.id, value: acc.label || '' };
-          state.confirm = null;
-          render();
-        },
-        switching,
-        t('renameTitle')
-      )
+    const editId = `rename-account-${acc.id}`;
+    const inputId = `rename-input-${acc.id}`;
+    const editBtn = createIconButton(
+      'edit',
+      'btn btn-icon',
+      () => {
+        state.rename = { id: acc.id, value: acc.label || '' };
+        state.confirm = null;
+        render();
+        const input = el(inputId);
+        input.focus();
+        input.select();
+      },
+      switching,
+      t('renameTitle')
     );
+    editBtn.id = editId;
+    editBtn.setAttribute('aria-label', `${t('renameTitle')} ${nameEl.textContent}`);
+    actions.appendChild(editBtn);
     const removeBtn = createIconButton(
       'trash',
       'btn btn-icon btn-icon-danger',
@@ -1605,6 +1619,7 @@
       t('deleteTitle')
     );
     removeBtn.id = `confirm-remove-${acc.id}`;
+    removeBtn.setAttribute('aria-label', `${t('deleteTitle')} ${nameEl.textContent}`);
     removeBtn.setAttribute('aria-haspopup', 'dialog');
     actions.appendChild(removeBtn);
 
@@ -1618,32 +1633,42 @@
       form.className = 'inline-form';
       form.autocomplete = 'off';
       const input = document.createElement('input');
+      input.id = inputId;
       input.type = 'text';
+      input.readOnly = switching;
       input.maxLength = 40;
       input.value = state.rename.value;
       input.placeholder = t('renamePlaceholder');
+      input.setAttribute('aria-label', `${t('renameTitle')} ${nameEl.textContent}`);
       input.addEventListener('input', (e) => {
         if (state.rename) state.rename.value = e.target.value;
       });
       const saveBtn = document.createElement('button');
+      saveBtn.id = `rename-save-${acc.id}`;
       saveBtn.type = 'submit';
       saveBtn.className = 'btn btn-secondary btn-sm';
       saveBtn.textContent = t('saveBtn');
       saveBtn.disabled = switching;
-      const cancelBtn = createButton(
-        t('cancelBtn'),
-        'btn btn-ghost btn-sm',
-        () => {
-          state.rename = null;
-          render();
-        },
-        switching
-      );
+      const cancelRename = () => {
+        state.rename = null;
+        render();
+        focusControl(editId);
+      };
+      const cancelBtn = createButton(t('cancelBtn'), 'btn btn-ghost btn-sm', cancelRename, switching);
+      cancelBtn.id = `rename-cancel-${acc.id}`;
+      input.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || event.isComposing || switching) return;
+        event.preventDefault();
+        cancelRename();
+      });
       form.addEventListener('submit', (e) => {
         e.preventDefault();
+        if (switching) return;
         const nextLabel = input.value;
-        state.rename = null;
-        executeAction(() => apiPost('/api/accounts/rename', { id: acc.id, label: nextLabel }));
+        // Keep the field focusable while saving. The final render restores the edit button
+        // only if the user has not already moved to another control.
+        void executeAction(() => apiPost('/api/accounts/rename', { id: acc.id, label: nextLabel })
+          .finally(() => { state.rename = null; }));
       });
       form.append(input, saveBtn, cancelBtn);
       content.appendChild(form);
@@ -1651,6 +1676,7 @@
 
     const usageBar = existingItem?.querySelector('.account-usage-bar') || createUsageBar(acc.id);
     usageBar.querySelector('.usage-toggle-label').textContent = t('viewUsage');
+    usageBar.querySelector('.usage-toggle-btn').setAttribute('aria-label', `${t('viewUsage')} ${nameEl.textContent}`);
     if (existingItem) {
       // Keep the popover and its anchor connected across account refreshes.
       for (const child of Array.from(item.children)) {
@@ -1687,12 +1713,18 @@
     }
     el('saved-count').textContent = String(accounts.length);
     const listEl = el('accounts-list');
+    // Capture before replacing controls, and restore after any reordering of the list.
+    const focusedItem = Array.from(listEl?.children || []).find((item) => item.contains(document.activeElement));
+    const focused = focusedItem ? document.activeElement : null;
+    const selection = focused?.tagName === 'INPUT'
+      ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
 
     if (accounts.length === 0) {
       const empty = document.createElement('li');
       empty.className = 'empty-state';
       empty.textContent = canCaptureActiveAccount(active) ? t('emptyAccountsWithUnsaved') : t('emptyAccounts');
       listEl.replaceChildren(empty);
+      if (focused) focusPanelAction();
       return;
     }
 
@@ -1711,11 +1743,18 @@
         if (existingItem && listEl.moveBefore) listEl.moveBefore(item, next);
         else listEl.insertBefore(item, next);
       }
-      if (!existingItem && !('interestForElement' in HTMLButtonElement.prototype)) {
-        bindTipFallback(item.querySelector('.usage-toggle-btn'), { interactive: true });
-      }
       if (item.querySelector('.usage-popover:popover-open')) updateUsagePopover(acc.id);
     });
+    if (focused && document.activeElement === document.body) {
+      const id = focusedItem.dataset.accountId;
+      if (!focusedItem.isConnected) {
+        focusPanelAction();
+      } else if (focused.id && focusControl(focused.id)) {
+        if (selection) document.activeElement.setSelectionRange(...selection);
+      } else if (!focusControl(`rename-input-${id}`) && !focusControl(`rename-account-${id}`)) {
+        focusControl(`usage-toggle-${id}`);
+      }
+    }
   }
 
   function guardSettingsDisabled() {
@@ -1790,8 +1829,11 @@
     if (!state.relaunchArgsEditing || state.relaunchArgsSaving) return;
     state.relaunchArgsEditing = false;
     state.relaunchArgsDraft = null;
-    const notice = el('notice');
-    if (state.relaunchArgsNoticeText && notice && notice.textContent === state.relaunchArgsNoticeText) {
+    const box = el('notice');
+    const message = el('notice-message');
+    const hasChildMsg = Boolean(message && typeof box?.contains === 'function' && box.contains(message));
+    const target = hasChildMsg ? message : box;
+    if (state.relaunchArgsNoticeText && target?.textContent === state.relaunchArgsNoticeText) {
       showNotice('');
     }
     state.relaunchArgsNoticeText = '';
@@ -2005,10 +2047,6 @@
   }
 
   function render() {
-    const dialog = el('confirm-dialog');
-    if (state.confirm && dialog && !isConfirmDialogOpen(dialog)) {
-      captureDialogOpener(dialog);
-    }
     applyStaticText();
     renderHeaderAndUnsavedBanner(state.data);
     renderAccountsSection(state.data);
@@ -2650,57 +2688,76 @@
     }
   }
 
-  function bindTipFallback(button, { interactive = false } = {}) {
+  function bindUsagePreview(button, popover) {
+    let timer;
+    let preview = false;
+    const clearTimer = () => clearTimeout(timer);
+    button.addEventListener('pointerenter', (event) => {
+      if (event.pointerType === 'touch') return;
+      clearTimer();
+      if (popover.matches(':popover-open')) return;
+      timer = setTimeout(() => {
+        if (!popover.isConnected || popover.matches(':popover-open')) return;
+        popover.showPopover({ source: button });
+        preview = true;
+      }, 180);
+    });
+    // Leave enough time to cross the gap between the anchor and the top layer.
+    const scheduleHide = () => {
+      clearTimer();
+      if (!preview) return;
+      timer = setTimeout(() => {
+        if (preview && popover.isConnected && popover.matches(':popover-open') &&
+            !popover.contains(document.activeElement) && !button.matches(':hover') && !popover.matches(':hover')) {
+          popover.hidePopover();
+        }
+      }, 200);
+    };
+    button.addEventListener('pointerleave', scheduleHide);
+    popover.addEventListener('pointerenter', clearTimer);
+    popover.addEventListener('pointerleave', scheduleHide);
+    popover.addEventListener('focusout', scheduleHide);
+    button.addEventListener('click', (event) => {
+      clearTimer();
+      // Pin an existing preview. Otherwise leave activation to the native popovertarget.
+      if (preview && popover.matches(':popover-open')) event.preventDefault();
+      preview = false;
+    });
+    popover.addEventListener('beforetoggle', (event) => {
+      if (event.newState === 'closed') {
+        clearTimer();
+        preview = false;
+      }
+    });
+  }
+
+  function bindTipFallback(button) {
     const tip = button.popoverTargetElement;
     if (!tip?.showPopover) return;
-    let showTimer;
-    let shownByInterest = false;
     const showIfClosed = () => {
       if (!tip.isConnected || tip.matches(':popover-open')) return;
       tip.showPopover({ source: button });
-      shownByInterest = true;
-    };
-    const scheduleShow = () => {
-      if (interactive) {
-        clearTimeout(showTimer);
-        showTimer = setTimeout(showIfClosed, 180);
-      } else {
-        showIfClosed();
-      }
     };
 
     // Allow the pointer to cross the gap between the trigger and the top layer.
     const scheduleHide = () => {
-      clearTimeout(showTimer);
       setTimeout(() => {
-        if ((!interactive || shownByInterest) && !button.matches(':hover, :focus-visible') &&
+        if (!button.matches(':hover, :focus-visible') &&
             !tip.matches(':hover, :focus-within') && tip.matches(':popover-open')) {
           tip.hidePopover();
         }
       }, 200);
     };
     button.addEventListener('pointerenter', (event) => {
-      if (event.pointerType !== 'touch') scheduleShow();
+      if (event.pointerType !== 'touch') showIfClosed();
     });
     button.addEventListener('focus', () => {
-      if (button.matches(':focus-visible')) scheduleShow();
+      if (button.matches(':focus-visible')) showIfClosed();
     });
     button.addEventListener('blur', scheduleHide);
     button.addEventListener('pointerleave', scheduleHide);
     tip.addEventListener('pointerleave', scheduleHide);
     tip.addEventListener('focusout', scheduleHide);
-    if (interactive) {
-      button.addEventListener('click', (event) => {
-        clearTimeout(showTimer);
-        if (shownByInterest && tip.matches(':popover-open')) {
-          event.preventDefault();
-          shownByInterest = false;
-        }
-      });
-      tip.addEventListener('toggle', (event) => {
-        if (event.newState === 'closed') shownByInterest = false;
-      });
-    }
   }
 
   function bindEvents() {
@@ -2711,11 +2768,17 @@
     window.addEventListener('pagehide', () => stopQuotaEventSubscription());
     window.addEventListener('beforeunload', () => stopQuotaEventSubscription());
     document.addEventListener('toggle', handleUsagePopoverToggle, { capture: true });
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+      const popover = document.querySelector('.usage-popover:popover-open');
+      if (!popover || document.querySelector('.info-tip-popover:popover-open')) return;
+      event.preventDefault();
+      popover.hidePopover();
+      focusControl(`usage-toggle-${popover.dataset.accountId}`);
+    });
     const dialog = el('confirm-dialog');
     dialog.addEventListener('close', () => {
-      if (isConfirmDialogOpen(dialog) || suppressDialogCloseRestore) return;
-      if (state.confirm && !state.busy) cancelConfirmation();
-      else restoreDialogFocus();
+      if (!isConfirmDialogOpen(dialog)) cancelConfirmation();
     });
     dialog.addEventListener('cancel', (event) => {
       if (state.busy) event.preventDefault();
@@ -2723,6 +2786,12 @@
     dialog.addEventListener('click', (event) => {
       if (event.target === dialog && !state.busy) cancelConfirmation();
     });
+
+    const noticeDismiss = el('notice-dismiss');
+    if (noticeDismiss) {
+      noticeDismiss.appendChild(createIcon('close'));
+      noticeDismiss.addEventListener('click', () => showNotice(''));
+    }
 
     el('toggle-lang-btn').addEventListener('click', () => {
       state.lang = state.lang === 'zh' ? 'en' : 'zh';
@@ -2759,8 +2828,12 @@
     el('smart-switch-btn').addEventListener('click', () => void selectSmartSwitch());
     const switchResultDismiss = el('switch-result-dismiss');
     if (switchResultDismiss) {
-      switchResultDismiss.addEventListener('click', () => {
-        void executeAction(() => apiPost('/api/switch-result/dismiss', { revealEmails: state.revealEmails }));
+      switchResultDismiss.addEventListener('click', async () => {
+        const hadFocus = document.activeElement === switchResultDismiss;
+        await executeAction(() => apiPost('/api/switch-result/dismiss', { revealEmails: state.revealEmails }));
+        if (hadFocus && (document.activeElement === document.body || document.activeElement === switchResultDismiss)) {
+          if (!focusControl('switch-result-dismiss')) focusPanelAction();
+        }
       });
     }
 

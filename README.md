@@ -4,10 +4,10 @@ English | [简体中文](README.zh-CN.md) | [Changelog](CHANGELOG.md)
 
 [![CI](https://github.com/moon16u/antigravity-account-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/moon16u/antigravity-account-switcher/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-339933)
+![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D%2020-339933)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)
 
-A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **Google Antigravity 2.0** that manages multiple personal accounts with a **low-risk, local-first architecture**: official native Google sign-in, AES-256-GCM encrypted storage, local quota snapshots with reset-time estimation, and safe desktop restarts across Windows, WSL2, Linux, and macOS — built on **Node.js >= 18** with **zero external npm dependencies**, **zero outbound Google API calls**, and **zero idle polling**.
+A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **Google Antigravity 2.0** that manages multiple personal accounts with a **low-risk, local-first architecture**: official native Google sign-in, AES-256-GCM encrypted storage, local quota snapshots with reset-time estimation, and safe desktop restarts across Windows, WSL2, Linux, and macOS — built on **Node.js >= 20** with **zero external npm dependencies**, **zero outbound Google API calls**, and **zero idle polling**.
 
 > [!IMPORTANT]
 > **Upgrade notice (`v0.2.x / v0.3.x` → `v0.4.0`)**: `v0.4.0` switches to a local-first, low-risk architecture with no outbound Google API calls, no binary extraction, and no 60s background polling. If you installed an earlier version, please run `git pull` inside the plugin directory and restart Antigravity.
@@ -52,7 +52,7 @@ A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **
   - **Active-Work Guard**: checks running conversations, background tasks, terminals, and user child processes before closing the desktop app, pausing with **Recheck & Switch**, **Cancel**, or audited **Force Switch** (`FORCE_SWITCH_REQUESTED`).
 - **Event-Driven Quota Alerts, MCP Tools & Hard Agent Permission Gate**:
   - **Conversation-driven monitoring**: `PostInvocation` (`hooks.json` → `scripts/quota-hook.mjs`) writes a throttled local trigger file watched by the Sidecar via `fs.watch`, updating `quota-alert.json` only during active conversations with post-sleep wake refresh and confirm-before-alert revalidation (strictly zero idle requests). `PreInvocation` reads the local snapshot in milliseconds, filters expired buckets by `resetTime`, and injects per-conversation, per-level alerts (**`soft`** wrap-up reminder → **`hard`** switch alert).
-  - **Bundled stdio MCP server (`0.8.8`) & `/switch-account` skill**: exposes `get_switcher_status`, `list_accounts`, `get_quota` (live local RPC for active account, local snapshot projection for inactive accounts), and `switch_account` (`pickBest: true` ranks from local snapshots with least-recently-used unsnapshotted fallback).
+  - **Bundled stdio MCP server (`0.8.9`) & `/switch-account` skill**: exposes `get_switcher_status`, `list_accounts`, `get_quota` (live local RPC for active account, local snapshot projection for inactive accounts), and `switch_account` (`pickBest: true` ranks from local snapshots with least-recently-used unsnapshotted fallback).
   - **Hard Permission Gate (`Agent Autonomous Switch`, default OFF)**:
     - When **OFF**, the Agent is strictly **read-only** (status, quota, low-quota reminders). Calling `switch_account` fails closed at the MCP server with `AGENT_SWITCH_DISABLED`, both **Dynamic Threshold Range** and **Auto-Resume After Switch** are dimmed in the UI, and manual low-quota alerts evaluate against your exact **Low-Quota Alert Threshold**.
     - When **ON**, the Agent is authorized to switch on request or at the low-quota hard floor (still protected by the active-work guard), and **Dynamic Threshold Range** (`dynamicThresholdEnabled`) plus **Auto-Resume After Switch** can be toggled independently to wake your conversation once the new backend is ready (automatically skipping duplicate wakeups if Antigravity's native restart-resume has already resumed the conversation).
@@ -75,7 +75,7 @@ A cross-platform auxiliary-pane plugin (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) for **
 
 ## Requirements
 
-- **Node.js >= 18** available on the `PATH` visible to Antigravity's `language_server`.
+- **Node.js >= 20** available on the `PATH` visible to Antigravity's `language_server`.
 - **Zero npm packages** — no `npm install` needed.
 
 > **Unix `PATH` tip (WSL2 / macOS / Linux):**
@@ -159,8 +159,8 @@ Runtime data is isolated from plugin source files under `~/.gemini/antigravity/s
 
 ## Repository Structure
 
-- `plugin.json` — Plugin manifest (`antigravity-account-switcher`, `0.8.8`)
-- `mcp_config.json` / `scripts/mcp-server.mjs` — Bundled zero-dependency stdio MCP server (`0.8.8`)
+- `plugin.json` — Plugin manifest (`antigravity-account-switcher`, `0.8.9`)
+- `mcp_config.json` / `scripts/mcp-server.mjs` — Bundled zero-dependency stdio MCP server (`0.8.9`)
 - `hooks.json` / `scripts/quota-hook.mjs` — Lightweight `PreInvocation` & `PostInvocation` hooks
 - `skills/switch-account/SKILL.md` — `/switch-account` agent workflow skill
 - `sidecars/switcher/main.mjs` — Sidecar HTTP server, `fs.watch` event-driven quota refresh, security gates & rate limits
@@ -175,7 +175,7 @@ Runtime data is isolated from plugin source files under `~/.gemini/antigravity/s
 - `sidecars/switcher/switcher-worker.mjs` — Detached switch, native sign-in & auto-resume worker (retains dormant in-place reload path)
 - `sidecars/switcher/updater.mjs` — Strictly manual GitHub Release checker & updater (git fast-forward + pure-Node USTAR/PAX tarball verifier with allowlisted redirects and atomic writes)
 - `sidecars/switcher/public/` — Auxiliary-pane UI (`index.html`, `app.js`, `styles.css`, and offline `fonts/GoogleSans-Latin.woff2` under `OFL-1.1`)
-- `sidecars/switcher/test/` — Isolated unit & integration test suites (`227` tests across `in-place-and-memory.test.mjs`, `keyring-relaunch-and-hardening.test.mjs`, `mcp-and-hook.test.mjs`, `quota-events.test.mjs`, `quota-freshness.test.mjs`, `relaunch-args.test.mjs`, `switcher.test.mjs`, `ui-persistent-usage.test.mjs`, and `updater-and-resume.test.mjs`)
+- `sidecars/switcher/test/` — Isolated unit & integration test suites (`240` tests across `in-place-and-memory.test.mjs`, `keyring-relaunch-and-hardening.test.mjs`, `mcp-and-hook.test.mjs`, `quota-events.test.mjs`, `quota-freshness.test.mjs`, `relaunch-args.test.mjs`, `switcher.test.mjs`, `ui-persistent-usage.test.mjs`, and `updater-and-resume.test.mjs`)
 - `CHANGELOG.md` / `CHANGELOG.zh-CN.md` — Bilingual release changelog
 
 ## Running Tests

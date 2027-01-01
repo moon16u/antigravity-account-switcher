@@ -6,6 +6,25 @@ All notable changes to **Antigravity Account Switcher** are documented in this f
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.9] - 2027-01-01
+
+### Fixed
+
+- **Non-blocking async Windows Credential Manager reads & cached helper resolution** (`sidecars/switcher/token-store.mjs`, `sidecars/switcher/vault.mjs`, `sidecars/switcher/main.mjs`, `scripts/mcp-server.mjs`):
+  - Added cached async `PATH` lookup (`resolveWindowsHelperExecutableAsync`) and `execFile`-based async Windows credential reads (`readWindowsKeyringEntryAsync`, `captureCurrentAccountAsync`, `prepareSwitchJobAsync`), loading the vault after awaiting the credential lookup so saving an active account, backing up before a switch, or launching official native sign-in on Windows never stalls Sidecar HTTP long-polls or MCP requests.
+- **Fast stale-Hub skipping, in-memory MCP Hub caching, and deduplicated auto-resume RPCs** (`sidecars/switcher/quota-guard.mjs`, `scripts/mcp-server.mjs`, `sidecars/switcher/switcher-worker.mjs`):
+  - Bounded per-candidate probe budgets in `discoverLiveHub` when scanning `daemon/hub_*.json` (giving any remaining deadline budget to a slow candidate after quick-probing stale entries), cached the last verified live Hub endpoint across MCP tool calls (cleared automatically when a switch is dispatched), and reused `discoverLiveHub`'s `GetUserStatus` payload during post-relaunch auto-resume and in-place reload verification.
+- **Interactive `View Usage` popover semantics, keyboard focus preservation, and narrow-pane polish** (`sidecars/switcher/public/app.js`, `sidecars/switcher/public/index.html`, `sidecars/switcher/public/styles.css`):
+  - Separated interactive **View Usage** cards (`popover="auto"` without `interestfor`, preserving smooth `180ms` pointer hover preview, click-to-pin, and `Escape` focus restoration) from read-only `ⓘ` tooltips (`popover="hint"` + `interestfor`), preventing `Tab` navigation from unintentionally opening usage popovers or triggering active-account quota refreshes.
+  - Preserved keyboard focus and text selection across inline account rename (auto-focus on edit, `Escape` to cancel, focus restoration to the row's rename trigger), background list re-renders, dismissible `#notice` / switch-result banners, and `<dialog>` confirmations (including fallback focus when an account row is removed), alongside per-locale `Intl.DateTimeFormat` caching.
+  - Added `@container (max-width: 340px)` wrapping for narrow auxiliary panes without altering standard-width typography or native hairline borders, restored crisp `:focus-visible` outlines on text inputs and edge usage triggers, refined light-mode `.btn-danger` text contrast, aligned `#toggle-lang-btn` `lang` / Label-in-Name attributes, moved `#notice` inside `<main>` with an explicit dismiss control, and promoted `#confirm-dialog-title` to `<h2>`.
+
+### CI, Security & Tests
+
+- **Pinned GitHub Actions by commit SHA & aligned `Node.js >= 20` baseline** (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `README.md`, `README.zh-CN.md`):
+  - Pinned `actions/checkout` and `actions/setup-node` to immutable commit SHAs with `persist-credentials: false`, and updated bilingual `README` requirements to `Node.js >= 20` in line with the active CI test matrix.
+- Expanded the isolated test suite from 227 to **240 tests** across WSL2 (standard & `--use-env-proxy`) and native Windows Node.js.
+
 ## [0.8.8] - 2026-12-31
 
 ### Fixed

@@ -6,6 +6,25 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.8.9] - 2027-01-01
+
+### 修复
+
+- **Windows 凭据管理器读取异步非阻塞化与辅助解释器路径缓存**（`sidecars/switcher/token-store.mjs`、`sidecars/switcher/vault.mjs`、`sidecars/switcher/main.mjs`、`scripts/mcp-server.mjs`）：
+  - 新增带进程内缓存的异步 `PATH` 解析（`resolveWindowsHelperExecutableAsync`）与基于 `execFile` 的异步凭据读取（`readWindowsKeyringEntryAsync`、`captureCurrentAccountAsync`、`prepareSwitchJobAsync`），并在 `await` 凭据返回后再读取 `vault`，彻底消除 Windows 下保存当前账号、切号前备份与进入官方新登录对 Sidecar 长轮询及 MCP 事件循环的同步阻塞。
+- **陈旧 `daemon/hub_*.json` 快速探测跳过、MCP 活跃 Hub 缓存与自动续跑 RPC 去重**（`sidecars/switcher/quota-guard.mjs`、`scripts/mcp-server.mjs`、`sidecars/switcher/switcher-worker.mjs`）：
+  - `discoverLiveHub` 回退扫描 `daemon/hub_*.json` 时改为单候选限时探测（快速跳过失效陈旧端口，末尾保留剩余预算兜底慢候选）；MCP 进程内缓存上次已验证存活的 Hub 地址（派发切号任务时自动失效）；切号重启自动续跑与免重启重拉直接复用 `discoverLiveHub` 已获取的 `GetUserStatus` 结果，省去重复状态请求。
+- **「查看用量」交互浮窗语义分离、全链路键盘焦点保持与窄侧栏细节打磨**（`sidecars/switcher/public/app.js`、`sidecars/switcher/public/index.html`、`sidecars/switcher/public/styles.css`）：
+  - 将带交互按钮的「查看用量」浮窗由 `popover="hint"` + `interestfor` 改为 `popover="auto"`（保留 `180ms` 鼠标悬停预览、点击固定展开与 `Esc` 关闭归焦，只读 `ⓘ` 说明气泡维持 `popover="hint"` 不变），彻底消除键盘 `Tab` 路过账号行时自动弹窗与误发配额请求。
+  - 补齐行内重命名（点击编辑自动聚焦选中、`Esc` 取消并归焦编辑按钮）、后台推送重绘列表（保留当前焦点控件与输入光标选区）、关闭 `#notice` / 切号结果横幅及 `<dialog>` 确认窗（含删号后原按钮消失的自动兜底归焦）的键盘焦点链路，并按语言缓存 `Intl.DateTimeFormat`。
+  - 通过 `@container (max-width: 340px)` 为窄侧栏补齐自适应换行（常规宽度排版、字号与宿主风格极细分割线保持不变），修复文本输入框与贴边用量条的 `:focus-visible` 焦点环，微调浅色模式 `.btn-danger` 文字对比度，补齐语言切换按钮 `lang` 与匹配 `aria-label`，将 `#notice` 移入 `<main>` 内并支持手动关闭，确认弹窗标题升级为 `<h2>`。
+
+### CI、安全加固与测试
+
+- **GitHub Actions 锁定 commit SHA 并收口 `Node.js >= 20` 运行基线**（`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`README.md`、`README.zh-CN.md`）：
+  - 将 `actions/checkout` 与 `actions/setup-node` 锁定至固定 commit SHA 且显式设置 `persist-credentials: false`；中英文 `README` 最低环境要求统一对齐 CI 实测矩阵为 `Node.js >= 20`。
+- 全隔离回归测试由 227 项扩充至 **240 项**（WSL2 常规 / `--use-env-proxy` 双模式及 Windows 原生 Node.js 均全绿）。
+
 ## [0.8.8] - 2026-12-31
 
 ### 修复

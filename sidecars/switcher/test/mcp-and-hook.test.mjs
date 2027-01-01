@@ -11,6 +11,7 @@ import {
   rmSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
@@ -311,6 +312,83 @@ test('discoverLiveHub skips dead/excluded PIDs and validates live hub RPC', asyn
   assert.equal(found?.lsAddress, 'http://127.0.0.1:33333');
   assert.equal(found?.csrfToken, 'live-csrf');
   assert.equal(probedPorts.length, 1);
+});
+
+test('discoverLiveHub bounds a stalled newer port and preserves the full status payload', async (t) => {
+  const { paths, env } = makeSandbox(t);
+  const daemon = join(paths.appDataDir, 'daemon');
+  mkdirSync(daemon, { recursive: true });
+  for (const port of [30101, 30102]) {
+    const file = join(daemon, 'hub_' + port + '.json');
+    writeFileSync(file, JSON.stringify({ pid: process.pid, httpPort: port, csrfToken: 'local' }));
+    utimesSync(file, port, port);
+  }
+  const payload = { userStatus: { email: 'hub@example.com' }, extra: 'preserved' };
+  const probes = [];
+  const hub = await discoverLiveHub(env, {
+    timeoutMs: 1500,
+    rpcFn: async (probeEnv, method, { timeoutMs, signal }) => {
+      const port = new URL(probeEnv.ANTIGRAVITY_LS_ADDRESS).port;
+      probes.push({ port, method, timeoutMs, signal });
+      if (port === '30102') return new Promise(() => {});
+      return payload;
+    },
+  });
+  assert.deepEqual(probes.map(p => p.port), ['30102', '30101']);
+  assert.ok(probes[0].timeoutMs <= 450);
+  assert.ok(probes[0].signal.aborted);
+  assert.equal(hub.statusPayload, payload);
+  assert.equal(hub.userStatus, payload.userStatus);
+  const direct = await discoverLiveHub({
+    ...env, ANTIGRAVITY_LS_ADDRESS: hub.lsAddress, ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken,
+  }, { rpcFn: async () => payload });
+  assert.equal(direct.statusPayload, payload);
+  assert.equal(direct.hubKey, hub.hubKey);
+});
+
+test('MCP revalidates the cached hub, replaces stale endpoints and clears the cache on dispatch', async (t) => {
+  const { paths, env } = makeSandbox(t);
+  env.ANTIGRAVITY_LS_ADDRESS = '';
+  env.ANTIGRAVITY_CSRF_TOKEN = '';
+  saveGuardSettings(paths, { autoSwitchEnabled: true, inPlaceSwitchEnabled: false });
+  const target = importAccount(paths, { credentialText: makeSampleToken('target@example.com') });
+  const daemon = join(paths.appDataDir, 'daemon');
+  mkdirSync(daemon, { recursive: true });
+  function addHub(port) {
+    const file = join(daemon, 'hub_' + port + '.json');
+    writeFileSync(file, JSON.stringify({
+      pid: process.pid, httpPort: port, csrfToken: 'local-' + port, lsVersion: 'v' + port,
+    }));
+    utimesSync(file, port, port);
+    return file;
+  }
+  const probes = [];
+  const stale = new Set();
+  const { handleToolCall } = createMcpHandlers({
+    env,
+    async callLsRpc(probeEnv, method) {
+      const port = Number(new URL(probeEnv.ANTIGRAVITY_LS_ADDRESS).port);
+      probes.push([port, probeEnv.ANTIGRAVITY_CSRF_TOKEN, method]);
+      return stale.has(port) ? null : { userStatus: { email: 'active@example.com' } };
+    },
+    detectActiveWork: async () => ({ busy: false }),
+    quotaService: { capturePreSwitchSnapshot: async () => {} },
+    spawnWorker: (_path, _dir, workerEnv) => releaseSwitchLock(paths, workerEnv.SWITCHER_SWITCH_LOCK_TOKEN),
+  });
+  const status = () => handleToolCall('get_switcher_status');
+  const first = addHub(30201);
+  await status();
+  addHub(30202);
+  await status();
+  stale.add(30201);
+  unlinkSync(first);
+  await status();
+  addHub(30203);
+  const result = await handleToolCall('switch_account', { accountId: target.id });
+  assert.equal(JSON.parse(result.content[0].text).switching, true);
+  await status();
+  assert.deepEqual(probes, [30201, 30201, 30201, 30202, 30202, 30203]
+    .map(port => [port, 'local-' + port, 'GetUserStatus']));
 });
 
 test('active-work excludes caller conversationId and ignores MCP/hook scripts', () => {
@@ -889,7 +967,7 @@ function mcpFixture(t, overrides = {}) {
   return { paths, env, active, add, jobs, rpc, call, snapshot };
 }
 
-test('MCP stdio initializes at 0.8.8 and supports newline and Content-Length framing', (t) => {
+test('MCP stdio initializes at 0.8.9 and supports newline and Content-Length framing', (t) => {
   const { paths, env } = makeSandbox(t);
   saveGuardSettings(paths, { inPlaceSwitchEnabled: false });
   importAccount(paths, { credentialText: makeSampleToken('stdio@example.com') });
@@ -903,7 +981,7 @@ test('MCP stdio initializes at 0.8.8 and supports newline and Content-Length fra
   const { rest, messages } = parseJsonRpcBuffer(runStdio(MCP_SERVER_PATH, input, env, paths.dataDir));
   assert.equal(rest.length, 0);
   assert.deepEqual(messages.map(m => [m.msg.id, m.framing]), [[1, 'line'], [2, 'line'], [3, 'content-length']]);
-  assert.equal(messages[0].msg.result.serverInfo.version, '0.8.8');
+  assert.equal(messages[0].msg.result.serverInfo.version, '0.8.9');
   assert.equal(messages[1].msg.result.tools.length, 4);
   const switchTool = messages[1].msg.result.tools.find(tool => tool.name === 'switch_account');
   assert.match(switchTool.description, /Agent Autonomous Switch \(autoSwitchEnabled\) in Advanced Settings/);

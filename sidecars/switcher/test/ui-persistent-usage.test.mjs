@@ -111,7 +111,6 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
       this.dataset = {};
       this.children = [];
       this.parentElement = null;
-      this.isConnected = true;
       this.disabled = false;
       this.hidden = false;
       this.readOnly = false;
@@ -128,6 +127,10 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
 
     get id() {
       return this._id;
+    }
+
+    get isConnected() {
+      return this === root || Boolean(this.parentElement?.isConnected);
     }
 
     set id(val) {
@@ -179,6 +182,7 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
 
     _detachChild(child) {
       if (!child || !child.parentElement) return;
+      if (child.contains(activeElement)) activeElement = body;
       const idx = child.parentElement.children.indexOf(child);
       if (idx >= 0) child.parentElement.children.splice(idx, 1);
       child.parentElement = null;
@@ -235,8 +239,7 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
     }
 
     replaceChildren(...nodes) {
-      for (const old of this.children) old.parentElement = null;
-      this.children = [];
+      for (const old of [...this.children]) this._detachChild(old);
       this._textContent = '';
       this.append(...nodes);
     }
@@ -255,7 +258,19 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
     }
 
     focus() {
+      if (!this.isConnected || this.disabled || activeElement === this) return;
       activeElement = this;
+      this.dispatchEvent('focus');
+    }
+
+    select() {
+      this.setSelectionRange(0, this.value.length);
+    }
+
+    setSelectionRange(start, end, direction = 'none') {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+      this.selectionDirection = direction;
     }
 
     addEventListener(type, handler) {
@@ -264,17 +279,49 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
     }
 
     dispatchEvent(type, event = {}) {
-      const handlers = this._listeners.get(type) || [];
-      const payload = { target: this, preventDefault() {}, ...event };
-      for (const h of handlers) h(payload);
+      const payload = { target: this, preventDefault() { this.defaultPrevented = true; }, ...event };
+      for (const handler of this._listeners.get(type) || []) handler(payload);
+      if (type === 'keydown') fireDocumentEvent(type, payload);
+      if (!payload.defaultPrevented && type === 'keydown' && this.tagName === 'BUTTON' &&
+          (payload.key === 'Enter' || payload.key === ' ')) this.click();
+      return !payload.defaultPrevented;
     }
 
     click() {
-      if (this.disabled) return;
-      this.dispatchEvent('click');
+      if (this.disabled || !this.dispatchEvent('click')) return;
+      const popover = documentObj.getElementById(this.getAttribute('popovertarget'));
+      if (popover?._popoverOpen) popover.hidePopover();
+      else popover?.showPopover();
+    }
+
+    showPopover() {
+      if (this._popoverOpen) return;
+      this.dispatchEvent('beforetoggle', { newState: 'open' });
+      this._popoverOpen = true;
+      fireDocumentEvent('toggle', { target: this, newState: 'open' });
+    }
+
+    hidePopover() {
+      if (!this._popoverOpen) return;
+      this.dispatchEvent('beforetoggle', { newState: 'closed' });
+      this._popoverOpen = false;
+      fireDocumentEvent('toggle', { target: this, newState: 'closed' });
+    }
+
+    showModal() {
+      this.setAttribute('open', '');
+      this.querySelectorAll('button').find((button) => button.autofocus)?.focus();
+    }
+
+    close() {
+      this.removeAttribute('open');
+      if (this.contains(activeElement)) activeElement = body;
+      setImmediate(() => this.dispatchEvent('close'));
     }
 
     matches(selector) {
+      if (selector === ':popover-open') return this._popoverOpen;
+      if (selector === ':focus-visible') return activeElement === this;
       if (selector === '.usage-popover:popover-open') {
         return this.classList.contains('usage-popover') && this._popoverOpen;
       }
@@ -334,6 +381,8 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
     ['toggle-reveal-btn', 'button'],
     ['refresh-btn', 'button'],
     ['notice', 'div'],
+    ['notice-message', 'span'],
+    ['notice-dismiss', 'button'],
     ['saved-heading', 'h2'],
     ['saved-count', 'span'],
     ['smart-switch-btn', 'button'],
@@ -404,11 +453,13 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
     ['logs-view', 'pre'],
     ['footer-note', 'footer'],
     ['confirm-dialog', 'dialog'],
-    ['confirm-dialog-title', 'h3'],
+    ['confirm-dialog-title', 'h2'],
     ['confirm-dialog-content', 'div'],
   ]) {
     ensureId(id, tag);
   }
+  ensureId('notice').append(ensureId('notice-message'), ensureId('notice-dismiss'));
+  ensureId('confirm-dialog').append(ensureId('confirm-dialog-title'), ensureId('confirm-dialog-content'));
 
   const documentObj = {
     documentElement: root,
@@ -419,7 +470,8 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
       return activeElement;
     },
     getElementById(id) {
-      return idIndex.get(id) || null;
+      const node = idIndex.get(id);
+      return node?.isConnected ? node : null;
     },
     createElement(tag) {
       return new FakeNode(tag);
@@ -511,16 +563,14 @@ function createFakeDomHarness({ fetchImpl, lang = 'zh-CN', nowFn = () => Date.no
   function openPopover(accountId) {
     const popover = documentObj.getElementById(`usage-popover-${accountId}`);
     assert.ok(popover, `expected popover for ${accountId}`);
-    popover._popoverOpen = true;
-    fireDocumentEvent('toggle', { target: popover, newState: 'open' });
+    popover.showPopover();
     return popover;
   }
 
   function closePopover(accountId) {
     const popover = documentObj.getElementById(`usage-popover-${accountId}`);
     assert.ok(popover, `expected popover for ${accountId}`);
-    popover._popoverOpen = false;
-    fireDocumentEvent('toggle', { target: popover, newState: 'closed' });
+    popover.hidePopover();
     return popover;
   }
 
@@ -560,6 +610,206 @@ async function flushMicrotasks(turns = 5) {
     await new Promise((resolve) => setImmediate(resolve));
   }
 }
+
+async function bootInteractionPanel({ lastSwitchResult } = {}) {
+  const calls = [];
+  const data = {
+    active: { lsConnected: false },
+    accounts: [{ id: 'backup', label: '工作号', maskedEmail: 'wo***@example.com', isActive: false }],
+    lastSwitchResult,
+  };
+  const harness = createFakeDomHarness({
+    fetchImpl: async (path, body) => {
+      calls.push(path);
+      switch (path) {
+        case '/api/state': return data;
+        case '/api/accounts/usage': return { source: 'none' };
+        case '/api/accounts/rename':
+          return { ...data, accounts: [{ ...data.accounts[0], label: body.label }] };
+        case '/api/accounts/switch': return { ok: false, status: 500, error: '切换失败' };
+        case '/api/accounts/remove': return { ...data, accounts: [] };
+        case '/api/switch-result/dismiss': return { ...data, lastSwitchResult: null };
+        default: throw new Error(`Unexpected call: ${path}`);
+      }
+    },
+  });
+  harness.boot();
+  await flushMicrotasks();
+  const doc = harness.document;
+  return { doc, get: (id) => doc.getElementById(id), calls };
+}
+
+test('usage focus is inert, native button activation loads usage, and Escape returns to the trigger', async () => {
+  const { doc, get, calls } = await bootInteractionPanel();
+  const button = get('account-item-backup').querySelector('.usage-toggle-btn');
+  const popover = get('usage-popover-backup');
+  assert.equal(popover.getAttribute('popover'), 'auto');
+  assert.equal(button.hasAttribute('interestfor'), false);
+  assert.equal(button.getAttribute('popovertarget'), popover.id);
+  button.focus();
+  await flushMicrotasks();
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(calls, ['/api/state']);
+
+  button.dispatchEvent('keydown', { key: 'Enter' });
+  await flushMicrotasks();
+  assert.deepEqual(calls, ['/api/state', '/api/accounts/usage']);
+  assert.equal(button.getAttribute('aria-expanded'), 'true');
+  popover.focus();
+  popover.dispatchEvent('keydown', { key: 'Escape' });
+  assert.equal(doc.activeElement, button);
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  button.dispatchEvent('keydown', { key: ' ' });
+  button.dispatchEvent('pointerleave');
+  await flushMicrotasks();
+  assert.equal(popover.matches(':popover-open'), true);
+  button.dispatchEvent('keydown', { key: 'Escape' });
+  assert.equal(popover.matches(':popover-open'), false);
+  assert.equal(calls.length, 2);
+});
+
+test('usage preview ignores touch and fleeting hover, bridges the gap, and supports click to pin', async () => {
+  const { get, calls } = await bootInteractionPanel();
+  const button = get('account-item-backup').querySelector('.usage-toggle-btn');
+  const popover = get('usage-popover-backup');
+  const hover = () => button.dispatchEvent('pointerenter', { pointerType: 'mouse' });
+  button.dispatchEvent('pointerenter', { pointerType: 'touch' });
+  await flushMicrotasks();
+  hover();
+  button.dispatchEvent('pointerleave');
+  await flushMicrotasks();
+  assert.deepEqual(calls, ['/api/state']);
+  hover();
+  assert.equal(popover.matches(':popover-open'), false);
+  await flushMicrotasks();
+  assert.deepEqual(calls, ['/api/state', '/api/accounts/usage']);
+  button.dispatchEvent('pointerleave');
+  popover.dispatchEvent('pointerenter');
+  await flushMicrotasks();
+  assert.equal(popover.matches(':popover-open'), true);
+  popover.dispatchEvent('pointerleave');
+  await flushMicrotasks();
+  assert.equal(popover.matches(':popover-open'), false);
+  hover();
+  await flushMicrotasks();
+  button.click();
+  button.dispatchEvent('pointerleave');
+  await flushMicrotasks();
+  assert.equal(popover.matches(':popover-open'), true);
+  button.click();
+  assert.equal(popover.matches(':popover-open'), false);
+});
+
+test('row refresh preserves button focus, rename draft and selection, and all rename exits restore edit focus', async () => {
+  const { doc, get, calls } = await bootInteractionPanel();
+  const edit = () => get('rename-account-backup');
+  const refresh = async () => {
+    get('toggle-reveal-btn').click();
+    await flushMicrotasks();
+  };
+  for (const id of ['confirm-switch-backup', 'rename-account-backup', 'confirm-remove-backup', 'usage-toggle-backup']) {
+    const control = get(id);
+    assert.ok(control.getAttribute('aria-label').includes('工作号'));
+    control.focus();
+    await refresh();
+    assert.equal(doc.activeElement, get(id));
+    assert.ok(doc.activeElement.isConnected);
+  }
+  edit().click();
+  const input = get('rename-input-backup');
+  assert.equal(doc.activeElement, input);
+  assert.match(input.getAttribute('aria-label'), /重命名 工作号/);
+  assert.deepEqual([input.selectionStart, input.selectionEnd], [0, input.value.length]);
+  input.value = '我的账号';
+  input.dispatchEvent('input');
+  input.setSelectionRange(1, 3, 'backward');
+  await refresh();
+  const next = get('rename-input-backup');
+  assert.notEqual(next, input);
+  assert.equal(doc.activeElement, next);
+  assert.equal(next.value, '我的账号');
+  assert.deepEqual([next.selectionStart, next.selectionEnd, next.selectionDirection], [1, 3, 'backward']);
+  next.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(doc.activeElement, next);
+  next.dispatchEvent('keydown', { key: 'Escape' });
+  assert.equal(get('rename-input-backup'), null);
+  assert.equal(doc.activeElement, edit());
+  edit().click();
+  get('rename-cancel-backup').focus();
+  get('rename-cancel-backup').click();
+  assert.equal(doc.activeElement, edit());
+  assert.equal(calls.includes('/api/accounts/rename'), false);
+  edit().click();
+  const draft = get('rename-input-backup');
+  draft.value = '新备注';
+  draft.dispatchEvent('input');
+  get('rename-save-backup').focus();
+  draft.parentElement.dispatchEvent('submit');
+  assert.equal(doc.activeElement, get('rename-input-backup'));
+  assert.equal(doc.activeElement.readOnly, true);
+  await flushMicrotasks();
+  assert.equal(doc.activeElement, edit());
+  assert.match(edit().getAttribute('aria-label'), /新备注/);
+  edit().click();
+  get('rename-input-backup').parentElement.dispatchEvent('submit');
+  get('toggle-lang-btn').focus();
+  await flushMicrotasks();
+  assert.equal(doc.activeElement, get('toggle-lang-btn'));
+});
+
+test('language label includes visible text, the main landmark contains a dismissible notice, and dialog heading is h2', async () => {
+  const html = readFileSync(INDEX_HTML_URL, 'utf8');
+  const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/)?.[1];
+  assert.match(main, /^\s*<div id="notice"[^>]*>[\s\S]*?<button id="notice-dismiss"/);
+  assert.match(html, /<h2 id="confirm-dialog-title"[^>]*><\/h2>/);
+  assert.match(html, /class="info-tip-btn"[^>]*interestfor="guard-alert-tip"/);
+  assert.match(html, /id="guard-alert-tip"[^>]*popover="hint"/);
+  const { doc, get } = await bootInteractionPanel();
+  const lang = get('toggle-lang-btn');
+  for (const [label, locale] of [['EN', 'en'], ['中', 'zh-CN']]) {
+    assert.equal(lang.textContent, label);
+    assert.equal(lang.getAttribute('lang'), locale);
+    assert.ok(lang.getAttribute('aria-label').startsWith(label));
+    lang.click();
+  }
+  get('confirm-switch-backup').focus();
+  get('confirm-switch-backup').click();
+  get('confirm-dialog-content').querySelector('.btn-primary').click();
+  await flushMicrotasks();
+  assert.equal(get('confirm-dialog').hasAttribute('open'), false);
+  assert.equal(doc.activeElement, get('confirm-switch-backup'));
+  assert.equal(get('notice').classList.contains('hidden'), false);
+  assert.equal(get('notice-message').textContent, '切换失败');
+  get('notice-dismiss').focus();
+  get('notice-dismiss').click();
+  assert.equal(get('notice').classList.contains('hidden'), true);
+  assert.equal(get('notice-message').textContent, '');
+  assert.equal(doc.activeElement, get('smart-switch-btn'));
+});
+
+test('dismissed banner and removed dialog opener hand focus to an available panel action', async () => {
+  const { doc, get } = await bootInteractionPanel({ lastSwitchResult: { ok: false, at: new Date().toISOString() } });
+  const dismiss = get('switch-result-dismiss');
+  dismiss.focus();
+  dismiss.click();
+  await flushMicrotasks();
+  assert.equal(get('switch-result-banner').classList.contains('hidden'), true);
+  assert.equal(doc.activeElement, get('smart-switch-btn'));
+  get('confirm-remove-backup').focus();
+  get('confirm-remove-backup').click();
+  get('confirm-dialog').close();
+  await flushMicrotasks();
+  assert.equal(doc.activeElement, get('confirm-remove-backup'));
+  get('confirm-remove-backup').click();
+  get('confirm-dialog-content').querySelector('.btn-pill').click();
+  assert.equal(doc.activeElement, get('confirm-remove-backup'));
+  get('confirm-remove-backup').click();
+  get('confirm-dialog-content').querySelector('.btn-danger').click();
+  await flushMicrotasks();
+  assert.equal(get('account-item-backup'), null);
+  assert.equal(get('confirm-dialog').hasAttribute('open'), false);
+  assert.equal(doc.activeElement, get('add-account-btn'));
+});
 
 test('initial /api/state hydrates usageSnapshots and renders inline Gemini metrics immediately without hover', async () => {
   const calls = [];

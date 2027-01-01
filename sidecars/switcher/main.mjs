@@ -34,7 +34,7 @@ import {
 import {
   acquireSwitchLock,
   appendSwitchLog,
-  captureCurrentAccount,
+  captureCurrentAccountAsync,
   clearLastSwitchResult,
   ensureSecureDir,
   getVaultKeySource,
@@ -43,7 +43,7 @@ import {
   loadVault,
   maskEmail,
   normalizeEmail,
-  prepareSwitchJob,
+  prepareSwitchJobAsync,
   readActiveTokenAsync,
   readLastSwitchResult,
   readRecentLogs,
@@ -981,7 +981,7 @@ export async function createApp(options = {}) {
       if (blocked) return blocked;
       try {
         const lsUser = await getUserStatus();
-        const saved = captureCurrentAccount(paths, {
+        const saved = await captureCurrentAccountAsync(paths, {
           label: typeof data?.label === 'string' ? data.label : '',
           fallbackEmail: lsUser.email,
           tierName: lsUser.lsConnected ? lsUser.tierName : '',
@@ -1257,7 +1257,7 @@ export async function createApp(options = {}) {
           : {}),
         ...(env.ANTIGRAVITY_GEMINI_DIR ? { geminiDir: String(env.ANTIGRAVITY_GEMINI_DIR).trim() } : {}),
       };
-      const job = prepareSwitchJob(paths, {
+      const job = await prepareSwitchJobAsync(paths, {
         mode,
         inPlaceSwitch,
         memoryMaxMb: settings.memoryMaxMb,

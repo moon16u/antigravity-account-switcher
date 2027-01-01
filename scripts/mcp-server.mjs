@@ -22,7 +22,7 @@ import {
   listPublicAccounts,
   maskEmail,
   normalizeEmail,
-  prepareSwitchJob,
+  prepareSwitchJobAsync,
   readActiveTokenAsync,
   readLastSwitchResult,
   releaseSwitchLock,
@@ -35,7 +35,7 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = join(__dirname, '..', 'sidecars', 'switcher', 'switcher-worker.mjs');
 const MAX_RPC_BUFFER_BYTES = 2 * 1024 * 1024;
-const SERVER_VERSION = '0.8.8';
+const SERVER_VERSION = '0.8.9';
 const FIXED_RESUME_MESSAGE = '账号已切换完成，请继续刚才未完成的任务。';
 
 export const MCP_TOOLS = Object.freeze([
@@ -151,6 +151,9 @@ export function createMcpHandlers(options = {}) {
   );
   const memoryMonitor = options.memoryMonitor || createMemoryMonitor({ env, measureFn: options.measureMemoryFn });
   const discoverHubFn = options.discoverLiveHub || discoverLiveHub;
+  const cacheHub = !options.discoverLiveHub && !env.ANTIGRAVITY_LS_ADDRESS && !env.ANTIGRAVITY_CSRF_TOKEN;
+  let lastLiveHub = null;
+  let hubGeneration = 0;
   const detectActiveWorkFn = options.detectActiveWork || detectActiveWork;
   let quotaContextKey = '';
   let quotaService = options.quotaService;
@@ -163,17 +166,30 @@ export function createMcpHandlers(options = {}) {
         useTokenKeyring: paths.useTokenKeyring,
       }));
 
-  async function resolveLiveContext() {
-    const liveHub = await discoverHubFn(env, { appDataDir: paths.appDataDir }).catch(() => null);
-    const lsConnected = Boolean(liveHub);
-    const lsEnv = liveHub
+  function hubEnv(hub) {
+    return hub
       ? {
           ...env,
-          ANTIGRAVITY_LS_ADDRESS: liveHub.lsAddress,
-          ANTIGRAVITY_CSRF_TOKEN: liveHub.csrfToken,
-          ...(liveHub.lsVersion ? { ANTIGRAVITY_LS_VERSION: liveHub.lsVersion } : {}),
+          ANTIGRAVITY_LS_ADDRESS: hub.lsAddress,
+          ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken,
+          ...(hub.lsVersion ? { ANTIGRAVITY_LS_VERSION: hub.lsVersion } : {}),
         }
       : { ...env };
+  }
+
+  async function resolveLiveContext() {
+    const generation = hubGeneration;
+    const liveHub = await discoverHubFn(lastLiveHub ? hubEnv(lastLiveHub) : env, {
+      appDataDir: paths.appDataDir,
+      ...(!options.discoverLiveHub && options.callLsRpc ? { rpcFn: options.callLsRpc } : {}),
+    }).catch(() => null);
+    if (cacheHub && generation === hubGeneration) {
+      lastLiveHub = liveHub
+        ? { lsAddress: liveHub.lsAddress, csrfToken: liveHub.csrfToken, lsVersion: liveHub.lsVersion }
+        : null;
+    }
+    const lsConnected = Boolean(liveHub);
+    const lsEnv = hubEnv(liveHub);
     const lsEmail = normalizeEmail(liveHub?.userStatus?.email || '');
     const lsTierName = typeof liveHub?.userStatus?.userTier?.name === 'string' ? liveHub.userStatus.userTier.name : '';
     const active = await readActiveTokenAsync(paths, lsEnv);
@@ -550,7 +566,7 @@ export function createMcpHandlers(options = {}) {
         inPlaceSwitch = !memoryCapReached;
         if (memoryCapReached) appendSwitchLog(paths, `MEMORY_CAP_FALLBACK totalMb=${memSample.totalMb} maxMb=${effectiveSettings.memoryMaxMb}`);
       }
-      const job = prepareSwitchJob(paths, {
+      const job = await prepareSwitchJobAsync(paths, {
         mode: 'switch',
         accountId: targetAccountId,
         fallbackEmail: ctx.lsEmail,
@@ -567,6 +583,8 @@ export function createMcpHandlers(options = {}) {
 
       await spawnWorker(job.jobPath, paths.dataDir, { ...ctx.lsEnv, SWITCHER_SWITCH_LOCK_TOKEN: lock.token });
       dispatched = true;
+      hubGeneration++;
+      lastLiveHub = null;
       ctx.quotaService.invalidateCache?.();
 
       const when = waitConversationIdle

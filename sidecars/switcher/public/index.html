@@ -20,15 +20,18 @@
         </span>
       </div>
       <div class="header-actions">
-        <button id="toggle-lang-btn" type="button" class="btn btn-ghost btn-lang" aria-label="Switch language" title="Switch to English">EN</button>
+        <button id="toggle-lang-btn" type="button" class="btn btn-ghost btn-lang" lang="en" aria-label="EN — Switch to English" title="Switch to English">EN</button>
         <button id="toggle-reveal-btn" type="button" class="btn btn-icon" aria-label="显示邮箱" title="显示完整邮箱"></button>
         <button id="refresh-btn" type="button" class="btn btn-icon" aria-label="刷新" title="刷新账号状态"></button>
       </div>
     </header>
 
-    <div id="notice" class="notice hidden" role="status" aria-live="polite"></div>
-
     <main class="main-content">
+      <div id="notice" class="notice hidden" role="status" aria-live="polite">
+        <span id="notice-message"></span>
+        <button id="notice-dismiss" type="button" class="btn btn-icon" aria-label="关闭提示"></button>
+      </div>
+
       <section class="card accounts-card" aria-labelledby="saved-heading">
         <div class="card-head">
           <div class="card-head-left">
@@ -235,7 +238,7 @@
 
     <dialog id="confirm-dialog" class="confirm-dialog" closedby="any" aria-labelledby="confirm-dialog-title">
       <div class="confirm-dialog-body">
-        <h3 id="confirm-dialog-title" class="confirm-dialog-title"></h3>
+        <h2 id="confirm-dialog-title" class="confirm-dialog-title"></h2>
         <div id="confirm-dialog-content" class="confirm-dialog-content"></div>
       </div>
     </dialog>

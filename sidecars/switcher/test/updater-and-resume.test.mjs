@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { createApp } from '../main.mjs';
-import { resumeConversationAfterRelaunch, runWorker } from '../switcher-worker.mjs';
+import { attemptInPlaceSwitch, resumeConversationAfterRelaunch, runWorker } from '../switcher-worker.mjs';
 import {
   applyPluginUpdate,
   checkForPluginUpdate,
@@ -137,6 +137,61 @@ test('isValidConversationId accepts standard and prefixed IDs while rejecting tr
   assert.equal(isValidConversationId('conv-1\ninject'), false);
   assert.equal(isValidConversationId('__proto__'), false);
   assert.equal(isValidConversationId('constructor'), false);
+});
+
+test('resume reuses discovery status and rejects the wrong account without a second GetUserStatus', async (t) => {
+  const { env, paths } = makeSandboxPaths(t);
+  const targetEmail = 'standby@example.com';
+  const methods = [];
+  const sent = [];
+  const candidates = [
+    { pid: 9101, userStatus: null },
+    { pid: 9102, statusPayload: { userStatus: { email: 'other@example.com' } }, userStatus: { email: targetEmail } },
+    { pid: 9103, userStatus: { email: targetEmail } },
+  ];
+  const result = await resumeConversationAfterRelaunch(paths, { conversationId: 'conv-reuse' }, env, {
+    targetEmail,
+    timeoutMs: 1000,
+    postHubReadyDelayMs: 0,
+    cmdInfo: { bin: 'agentapi', prefixArgs: [] },
+    discoverFn: async () => ({
+      lsAddress: 'http://127.0.0.1:41234', csrfToken: 'local', ...candidates.shift(),
+    }),
+    rpcFn: async (_env, method) => {
+      methods.push(method);
+      return { trajectorySummaries: {} };
+    },
+    execFn: (...args) => sent.push(args),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(candidates.length, 0);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(methods, ['GetAllCascadeTrajectories']);
+});
+
+test('in-place switch verifies the successor using discovery payload, including a signed-out user', async (t) => {
+  const { env, paths } = makeSandboxPaths(t);
+  const targetEmail = 'standby@example.com';
+  for (const mode of ['switch', 'new-login']) {
+    const methods = [];
+    let pid = 9200;
+    const status = mode === 'switch' ? { statusPayload: { userStatus: { email: targetEmail } } } : { userStatus: null };
+    const result = await attemptInPlaceSwitch(paths, { mode, targetEmail }, env, 'linux', {
+      isDesktopGuiRunningFn: () => true,
+      getLsPidsFn: () => [],
+      applyCredentialsFn: () => ({}),
+      respawnTimeoutMs: 500,
+      discoverFn: async () => ({
+        lsAddress: 'http://127.0.0.1:41235', csrfToken: 'local', pid: ++pid, ...status,
+      }),
+      rpcFn: async (_env, method) => {
+        methods.push(method);
+        return {};
+      },
+    });
+    assert.equal(result.completed, true);
+    assert.deepEqual(methods, ['AuthLogout', 'Restart']);
+  }
 });
 
 test('resumeConversationAfterRelaunch skips send-message when native startup resume is already running', async (t) => {
@@ -428,10 +483,9 @@ test('frontend applies usage cooldown, forced-colors switches, and targeted a11y
   assert.match(htmlSource, /id="toggle-reveal-btn"[^>]*aria-label="[^"]+"/);
   assert.match(htmlSource, /id="refresh-btn"[^>]*aria-label="[^"]+"/);
 
-  assert.match(appSource, /dialogOpener/);
-  assert.match(appSource, /opener\.isConnected/);
-  assert.match(appSource, /opener\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
-  assert.match(appSource, /restoreDialogFocus\(\)/);
+  assert.match(appSource, /\bdialogOpenerId\b/);
+  assert.match(appSource, /\bfocusControl\(/);
+  assert.match(appSource, /control\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
 
   assert.doesNotMatch(appSource, /\.innerHTML\b/);
   assert.doesNotMatch(htmlSource, /\sinnerHTML\s*=/);

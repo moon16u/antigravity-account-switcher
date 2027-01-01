@@ -684,6 +684,18 @@ function matchesTargetEmail(userStatus, targetEmail) {
   return Boolean(reportedEmail && reportedEmail === normalizeEmail(targetEmail));
 }
 
+function getHubStatus(hub, env, deadline, rpcFn) {
+  if (Object.hasOwn(hub, 'statusPayload') || Object.hasOwn(hub, 'userStatus')) {
+    return hub.statusPayload ?? { userStatus: hub.userStatus };
+  }
+  const hubEnv = {
+    ...env,
+    ANTIGRAVITY_LS_ADDRESS: hub.lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken,
+  };
+  return probeBeforeDeadline(deadline, (budget) => rpcFn(hubEnv, 'GetUserStatus', budget));
+}
+
 function verifyNewHubAccount(status, mode, targetEmail) {
   if (!status || typeof status !== 'object' || Array.isArray(status)) return false;
   const { userStatus } = status;
@@ -749,12 +761,7 @@ export async function resumeConversationAfterRelaunch(
     );
     const pidBlocked = mismatchedPids.has(candidate?.pid) || (!isFreshHub && excludePids.has(candidate?.pid));
     if (candidate?.lsAddress && candidate.csrfToken && !pidBlocked) {
-      const candidateEnv = {
-        ...probeEnv,
-        ANTIGRAVITY_LS_ADDRESS: candidate.lsAddress,
-        ANTIGRAVITY_CSRF_TOKEN: candidate.csrfToken,
-      };
-      const status = await probeBeforeDeadline(deadline, (budget) => rpcFn(candidateEnv, 'GetUserStatus', budget));
+      const status = await getHubStatus(candidate, probeEnv, deadline, rpcFn);
       if (Date.now() < deadline && verifyNewHubAccount(status, 'switch', targetEmail)) {
         liveHub = candidate;
         break;
@@ -1087,12 +1094,7 @@ export async function attemptInPlaceSwitch(paths, jobCtx, effectiveEnv, runtime,
           deadline = Math.max(deadline, Date.now() + authHydrateTimeoutMs);
         }
       }
-      const successorEnv = {
-        ...probeEnv,
-        ANTIGRAVITY_LS_ADDRESS: newHub.lsAddress,
-        ANTIGRAVITY_CSRF_TOKEN: newHub.csrfToken,
-      };
-      const status = await probeBeforeDeadline(deadline, (budget) => rpcFn(successorEnv, 'GetUserStatus', budget));
+      const status = await getHubStatus(newHub, probeEnv, deadline, rpcFn);
       if (Date.now() < deadline && verifyNewHubAccount(status, jobCtx.mode, jobCtx.targetEmail)) {
         logBestEffort(paths, `IN_PLACE_SWITCH_OK pid=${pid}`);
         if (jobCtx.resume?.conversationId) {

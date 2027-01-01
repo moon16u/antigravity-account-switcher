@@ -1,5 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
 import {
   chmodSync,
   existsSync,
@@ -420,9 +421,11 @@ public static class AntigravityCredentialDeleter {
 `;
 
 const WINDOWS_HELPERS = ['python', 'py', 'python3', 'pwsh', 'powershell.exe'];
+const windowsHelperPaths = new Map();
 let preferredWindowsHelper = '';
 
 export function clearWindowsHelperCache() {
+  windowsHelperPaths.clear();
   preferredWindowsHelper = '';
 }
 
@@ -467,6 +470,61 @@ export function resolveWindowsHelperExecutable(name, env = process.env, {
   return '';
 }
 
+export async function resolveWindowsHelperExecutableAsync(name, env = process.env, {
+  system32 = resolveWindowsDirs(env, 'win32').system32, cwd = process.cwd(),
+} = {}) {
+  if (!WINDOWS_HELPERS.includes(name)) return '';
+  const excluded = new Set([
+    windowsDirectoryId(process.cwd()), windowsDirectoryId(await realpath('.')), windowsDirectoryId(cwd),
+  ]);
+  const path = env.PATH || env.Path || '';
+  const pathExt = env.PATHEXT || '.EXE;.COM';
+  const key = JSON.stringify([name, path, pathExt, system32, [...excluded]]);
+
+  async function usable(bin) {
+    try {
+      return isFullPath(bin) && !excluded.has(windowsDirectoryId(await realpath(dirname(bin))))
+        && (await lstat(bin)).isFile();
+    } catch {
+      return false;
+    }
+  }
+  async function find() {
+    if (name === 'powershell.exe') {
+      const bin = join(system32, 'WindowsPowerShell', 'v1.0', name);
+      return await usable(bin) ? bin : '';
+    }
+    const extensions = pathExt.split(';').map(ext => ext.trim().toLowerCase())
+      .filter(ext => ext === '.exe' || ext === '.com');
+    for (const entry of path.split(';')) {
+      const dir = entry.trim().replace(/^"(.*)"$/, '$1');
+      if (!isFullPath(dir) || excluded.has(windowsDirectoryId(dir))) continue;
+      for (const ext of extensions) {
+        const bin = join(dir, name + ext);
+        if (await usable(bin)) return bin;
+      }
+    }
+    return '';
+  }
+  // Cache searches, including misses, but recheck file type and directory before reuse.
+  const cached = windowsHelperPaths.get(key);
+  if (cached) {
+    const bin = await cached;
+    if (!bin || await usable(bin)) return bin;
+  }
+  const search = find();
+  windowsHelperPaths.set(key, search);
+  return search;
+}
+
+function windowsHelperCommand(name, python, powershell) {
+  const backend = name === 'powershell.exe' ? 'powershell' : name === 'pwsh' ? 'pwsh' : 'python';
+  const args = backend === 'python'
+    ? (name === 'py' ? ['-3', '-c', python] : ['-c', python])
+    : ['-NoProfile', '-NonInteractive', '-Command', powershell];
+  return { backend, args };
+}
+
 export function createWindowsHelperRunner(env, execFn = execFileSync) {
   const real = execFn === execFileSync;
   const { system32 } = resolveWindowsDirs(env, 'win32');
@@ -489,10 +547,7 @@ export function createWindowsHelperRunner(env, execFn = execFileSync) {
     for (const name of names) {
       const bin = real ? resolveWindowsHelperExecutable(name, env, { system32 }) : name;
       if (real && !isFullPath(bin)) continue;
-      const backend = name === 'powershell.exe' ? 'powershell' : name === 'pwsh' ? 'pwsh' : 'python';
-      const args = backend === 'python'
-        ? (name === 'py' ? ['-3', '-c', python] : ['-c', python])
-        : ['-NoProfile', '-NonInteractive', '-Command', powershell];
+      const { backend, args } = windowsHelperCommand(name, python, powershell);
       try {
         if (real && name === 'powershell.exe' && !assertNotSymlink(bin)) continue;
         const output = execFn(bin, args, {
@@ -525,10 +580,51 @@ export function createWindowsHelperRunner(env, execFn = execFileSync) {
   return { run, remove };
 }
 
-export function readWindowsKeyringEntry(
-  env = process.env,
-  { execFn = execFileSync, includeUnified = true, unifiedFirst = false } = {}
-) {
+export function createWindowsHelperRunnerAsync(env = process.env, execAsyncFn = execFileAsync) {
+  const real = execAsyncFn === execFileAsync;
+  const { system32 } = resolveWindowsDirs(env, 'win32');
+  async function run(python, powershell, parse, { psTimeout = 5000 } = {}) {
+    const current = windowsDirectoryId(await realpath('.'));
+    let cwd;
+    for (const dir of [system32, tmpdir(), dirname(process.cwd())]) {
+      try {
+        if (isFullPath(dir) && (await lstat(dir)).isDirectory() && windowsDirectoryId(await realpath(dir)) !== current) {
+          cwd = dir;
+          break;
+        }
+      } catch {
+        // Try the next working directory.
+      }
+    }
+    if (!cwd) return null;
+    const names = real && preferredWindowsHelper
+      ? [preferredWindowsHelper, ...WINDOWS_HELPERS.filter(name => name !== preferredWindowsHelper)]
+      : WINDOWS_HELPERS;
+    for (const name of names) {
+      const bin = real ? await resolveWindowsHelperExecutableAsync(name, env, { system32 }) : name;
+      if (!bin) continue;
+      const { backend, args } = windowsHelperCommand(name, python, powershell);
+      try {
+        const output = await execAsyncFn(bin, args, {
+          cwd, env: { ...env, NoDefaultCurrentDirectoryInExePath: '1' },
+          encoding: 'utf8', timeout: backend === 'python' ? 5000 : psTimeout,
+          windowsHide: true, maxBuffer: 128 * 1024,
+        });
+        const result = parse(String(output?.stdout ?? output ?? '').replace(/\r/g, ''), backend);
+        if (result != null) {
+          if (real) preferredWindowsHelper = name;
+          return result;
+        }
+      } catch {
+        // Invocation errors can contain credential data.
+      }
+    }
+    return null;
+  }
+  return { run };
+}
+
+function runWindowsKeyringRead(runner, includeUnified, unifiedFirst) {
   const targets = !includeUnified
     ? [WIN_CRED_TARGET, WIN_CRED_TARGET_LEGACY]
     : unifiedFirst
@@ -536,7 +632,6 @@ export function readWindowsKeyringEntry(
       : [WIN_CRED_TARGET, WIN_CRED_TARGET_LEGACY, WIN_CRED_TARGET_UNIFIED, WIN_CRED_TARGET_UNIFIED_LEGACY];
   const pyScript = buildWindowsReadPython(targets);
   const psScript = buildWindowsReadPowerShell(targets);
-  const runner = createWindowsHelperRunner(env, execFn);
   return runner.run(pyScript, psScript, (output, backend) => {
     if (/^CRED_NOT_FOUND$/m.test(output)) return { ok: true, found: false, raw: '', backend };
     const match = /^CRED_B64:((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?)$/m.exec(output);
@@ -544,7 +639,25 @@ export function readWindowsKeyringEntry(
       const raw = decodeWindowsCredentialBlob(Buffer.from(match[1], 'base64'));
       return { ok: true, found: Boolean(raw), raw, backend };
     }
-  }) ?? { ok: false, found: false, raw: '', backend: 'none', blocked: true };
+  });
+}
+
+export function readWindowsKeyringEntry(
+  env = process.env,
+  { execFn = execFileSync, includeUnified = true, unifiedFirst = false } = {}
+) {
+  const runner = createWindowsHelperRunner(env, execFn);
+  return runWindowsKeyringRead(runner, includeUnified, unifiedFirst)
+    ?? { ok: false, found: false, raw: '', backend: 'none', blocked: true };
+}
+
+export async function readWindowsKeyringEntryAsync(
+  env = process.env,
+  { execAsyncFn = execFileAsync, includeUnified = true, unifiedFirst = false } = {}
+) {
+  const runner = createWindowsHelperRunnerAsync(env, execAsyncFn);
+  return await runWindowsKeyringRead(runner, includeUnified, unifiedFirst)
+    ?? { ok: false, found: false, raw: '', backend: 'none', blocked: true };
 }
 
 export function clearWindowsKeyringEntryDetailed(env = process.env, { execFn = execFileSync } = {}) {
@@ -796,12 +909,11 @@ function prepareTokenRead(paths, env, opts) {
   }
 
   if (windows) {
-    const options = { unifiedFirst: slots.unified };
-    const res = typeof opts.winKeyringRead === 'function'
-      ? opts.winKeyringRead(options)
-      : readWindowsKeyringEntry(env, options);
-    const found = res?.ok && (res.found ?? Boolean(res.raw));
-    return { result: finish(found ? res.raw : undefined, res?.blocked) };
+    function finishWindows(res) {
+      const found = res?.ok && (res.found ?? Boolean(res.raw));
+      return finish(found ? res.raw : undefined, res?.blocked);
+    }
+    return { options: { unifiedFirst: slots.unified }, finishWindows };
   }
   const backend = opts.keyringBackend || createOsKeyringBackend(runtime, env);
   const users = slots.unified ? [KEYRING_USER_UNIFIED, KEYRING_USER] : [KEYRING_USER, KEYRING_USER_UNIFIED];
@@ -809,8 +921,13 @@ function prepareTokenRead(paths, env, opts) {
 }
 
 export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
-  const { result, backend, users, finish } = prepareTokenRead(paths, env, opts);
+  const { result, backend, users, finish, options, finishWindows } = prepareTokenRead(paths, env, opts);
   if (result) return result;
+  if (finishWindows) {
+    return finishWindows(typeof opts.winKeyringRead === 'function'
+      ? opts.winKeyringRead(options)
+      : readWindowsKeyringEntry(env, options));
+  }
   for (const user of users) {
     const raw = tryReadKeyringUser(backend, user, user !== undefined);
     if (raw) return finish(raw);
@@ -819,8 +936,14 @@ export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
 }
 
 export async function readActiveTokenRawAsync(paths, env = process.env, opts = {}) {
-  const { result, backend, users, finish } = prepareTokenRead(paths, env, opts);
+  const { result, backend, users, finish, options, finishWindows } = prepareTokenRead(paths, env, opts);
   if (result) return result;
+  if (finishWindows) {
+    const res = await (typeof opts.winKeyringRead === 'function'
+      ? opts.winKeyringRead(options)
+      : readWindowsKeyringEntryAsync(env, options));
+    return finishWindows(res);
+  }
   for (const user of users) {
     let value;
     try {

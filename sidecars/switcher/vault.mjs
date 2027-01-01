@@ -749,19 +749,34 @@ export function updateAccountSyncFields(paths, updates = [], env = process.env) 
   return updatedCount;
 }
 
-function readActiveTokenForSave(paths, env, tokenStoreOpts) {
-  const activeRaw = readActiveTokenRaw(paths, env, {
-    bypassCache: true, ...tokenStoreOpts, allowWindowsKeyringRead: true,
-  });
+function tokenOptionsForSave(tokenStoreOpts) {
+  return { bypassCache: true, ...tokenStoreOpts, allowWindowsKeyringRead: true };
+}
+
+function checkTokenRead(activeRaw) {
   if (!activeRaw.present && activeRaw.blocked) throw new Error('WINDOWS_KEYRING_READ_BLOCKED');
   return activeRaw;
 }
 
-export function captureCurrentAccount(
-  paths,
-  { label = '', fallbackEmail = '', tierName = '', projectId = '', env = process.env, tokenStoreOpts = {}, keyStoreOpts = {} } = {}
+function readActiveTokenForSave(paths, { env, tokenStoreOpts }) {
+  return checkTokenRead(readActiveTokenRaw(paths, env, tokenOptionsForSave(tokenStoreOpts)));
+}
+
+async function readActiveTokenForSaveAsync(paths, { env, tokenStoreOpts }) {
+  return checkTokenRead(await readActiveTokenRawAsync(paths, env, tokenOptionsForSave(tokenStoreOpts)));
+}
+
+export function captureCurrentAccount(paths, opts = {}) {
+  return saveCurrentAccount(paths, opts, readActiveTokenForSave(paths, opts));
+}
+
+export async function captureCurrentAccountAsync(paths, opts = {}) {
+  return saveCurrentAccount(paths, opts, await readActiveTokenForSaveAsync(paths, opts));
+}
+
+function saveCurrentAccount(
+  paths, { label = '', fallbackEmail = '', tierName = '', projectId = '', env = process.env, keyStoreOpts = {} }, activeRaw
 ) {
-  const activeRaw = readActiveTokenForSave(paths, env, tokenStoreOpts);
   if (!activeRaw.present) {
     throw new Error('NO_ACTIVE_CREDENTIAL');
   }
@@ -872,7 +887,28 @@ function clampMs(value, fallback, min, max) {
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
-export function prepareSwitchJob(
+function validateSwitchRequest({ mode, accountId }) {
+  if (mode !== 'switch' && mode !== 'new-login' && mode !== 'restart') {
+    throw new Error('INVALID_SWITCH_MODE');
+  }
+  if (mode === 'switch' && (typeof accountId !== 'string' || !UUID_RE.test(accountId))) {
+    throw new Error('INVALID_ACCOUNT_ID');
+  }
+}
+
+export function prepareSwitchJob(paths, opts = {}) {
+  validateSwitchRequest(opts);
+  return saveSwitchJob(paths, opts);
+}
+
+export async function prepareSwitchJobAsync(paths, opts = {}) {
+  validateSwitchRequest(opts);
+  // Load the vault after the await so concurrent edits are included in the backup.
+  const activeRaw = opts.mode === 'restart' ? null : await readActiveTokenForSaveAsync(paths, opts);
+  return saveSwitchJob(paths, opts, activeRaw);
+}
+
+function saveSwitchJob(
   paths,
   {
     mode,
@@ -889,15 +925,9 @@ export function prepareSwitchJob(
     relaunchPauseMs = 0,
     resume = null,
     waitConversationIdle = null,
-  } = {}
+  },
+  preparedToken
 ) {
-  if (mode !== 'switch' && mode !== 'new-login' && mode !== 'restart') {
-    throw new Error('INVALID_SWITCH_MODE');
-  }
-  if (mode === 'switch' && (typeof accountId !== 'string' || !UUID_RE.test(accountId))) {
-    throw new Error('INVALID_ACCOUNT_ID');
-  }
-
   ensureSecureDir(paths.dataDir);
   ensureSecureDir(paths.jobsDir);
   const key = getOrCreateKey(paths, env, keyStoreOpts);
@@ -910,7 +940,7 @@ export function prepareSwitchJob(
     const vault = loadVault(paths, env, keyStoreOpts);
 
     // Back up and synchronize the current token before replacing or removing it.
-    const activeRaw = readActiveTokenForSave(paths, env, tokenStoreOpts);
+    const activeRaw = preparedToken ?? readActiveTokenForSave(paths, { env, tokenStoreOpts });
     if (activeRaw.present && !activeRaw.oversize && activeRaw.raw) {
       const currentRaw = activeRaw.raw;
       const backupEnv = encryptPayload({ v: 1, backedUpAt: nowIso, rawText: currentRaw }, key);

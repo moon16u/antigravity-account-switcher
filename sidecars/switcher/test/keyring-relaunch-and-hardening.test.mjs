@@ -9,6 +9,7 @@ import { createApp } from '../main.mjs';
 import { relaunchAntigravity, resolveWindowsDirs, spawnDetachedWorker, syncOnboardingLastLoginUsername } from '../platform.mjs';
 import { notifyWindowsSwitchFailure, runWorker } from '../switcher-worker.mjs';
 import {
+  clearActiveTokenCache,
   clearWindowsHelperCache,
   clearWindowsKeyringEntry,
   clearWindowsKeyringEntryDetailed,
@@ -16,9 +17,12 @@ import {
   KEYRING_USER,
   KEYRING_USER_UNIFIED,
   readActiveTokenRaw,
+  readActiveTokenRawAsync,
   readWindowsKeyringEntry,
+  readWindowsKeyringEntryAsync,
   removeActiveTokenRaw,
   resolveWindowsHelperExecutable,
+  resolveWindowsHelperExecutableAsync,
   shouldClearWindowsKeyring,
   shouldUseOsKeyring,
   WIN_CRED_TARGET,
@@ -28,10 +32,14 @@ import {
   writeActiveTokenRaw,
 } from '../token-store.mjs';
 import {
+  captureCurrentAccountAsync,
   clearLastSwitchResult,
+  decryptPayload,
+  getOrCreateKey,
   importAccount,
   loadVault,
   prepareSwitchJob,
+  prepareSwitchJobAsync,
   readLastSwitchResult,
   resolvePaths,
   writeLastSwitchResult,
@@ -685,6 +693,94 @@ test('syncOnboardingLastLoginUsername preserves existing non-GCP lastLoginIsGcpT
   assert.equal(parsed['agy.onboarding.lastLoginIsGcpTos'], false);
 });
 
+
+test('async Windows helpers await fallback, preserve target priority and distinguish blocked reads', async () => {
+  const raw = makeSampleToken('async@example.com');
+  const calls = [];
+  const result = await readWindowsKeyringEntryAsync({}, {
+    unifiedFirst: true,
+    async execAsyncFn(bin, args, opts) {
+      calls.push({ bin, args, opts });
+      if (bin === 'python') throw new Error('missing');
+      return { stdout: 'CRED_B64:' + Buffer.from(raw, 'utf16le').toString('base64') + '\r\n' };
+    },
+  });
+  assert.deepEqual(result, { ok: true, found: true, raw, backend: 'python' });
+  assert.deepEqual(calls.map(call => call.bin), ['python', 'py']);
+  const { args, opts } = calls[1];
+  assert.deepEqual(args.slice(0, 2), ['-3', '-c']);
+  assert.ok(args[2].indexOf(WIN_CRED_TARGET_UNIFIED) < args[2].indexOf(WIN_CRED_TARGET_LEGACY + "'"));
+  assert.equal(opts.env.NoDefaultCurrentDirectoryInExePath, '1');
+  assert.notEqual(opts.cwd, process.cwd());
+  const blocked = await readWindowsKeyringEntryAsync({}, { execAsyncFn: async () => { throw new Error('blocked'); } });
+  assert.equal(blocked.blocked, true);
+});
+
+test('async Windows capture and switch use the awaited credential and skip reads on restart', async (t) => {
+  const { paths, env } = makeSandbox(t);
+  paths.useTokenKeyring = true;
+  const raw = makeSampleToken('async@example.com');
+  let reads = 0;
+  const tokenStoreOpts = {
+    runtime: 'win32',
+    async winKeyringRead({ unifiedFirst }) {
+      assert.equal(unifiedFirst, false);
+      reads++;
+      await new Promise(resolve => setImmediate(resolve));
+      return reads === 1 ? { blocked: true } : { ok: true, found: true, raw };
+    },
+  };
+  const opts = { env, tokenStoreOpts };
+  await assert.rejects(captureCurrentAccountAsync(paths, opts), /WINDOWS_KEYRING_READ_BLOCKED/);
+  const saved = await captureCurrentAccountAsync(paths, opts);
+  assert.equal(loadVault(paths, env).accounts[0].id, saved.id);
+  await prepareSwitchJobAsync(paths, { ...opts, mode: 'new-login' });
+  const backup = JSON.parse(readFileSync(paths.backupPath, 'utf8'));
+  assert.equal(decryptPayload(backup, getOrCreateKey(paths, env)).rawText, raw);
+  await prepareSwitchJobAsync(paths, { ...opts, mode: 'restart' });
+  await assert.rejects(prepareSwitchJobAsync(paths, { ...opts, mode: 'switch' }), /INVALID_ACCOUNT_ID/);
+  assert.equal(reads, 3);
+});
+
+test('async Windows helper cache respects exclusions, extensions and explicit invalidation', async (t) => {
+  const { root, dataDir } = makeSandbox(t);
+  t.after(clearWindowsHelperCache);
+  const env = { PATH: dataDir + ';' + root, PATHEXT: '.EXE' };
+  const find = (cwd = dataDir) => resolveWindowsHelperExecutableAsync('py', env, { cwd });
+  assert.equal(await find(), '');
+  writeFileSync(join(root, 'py.exe'), '');
+  writeFileSync(join(dataDir, 'py.exe'), '');
+  assert.equal(await find(), '');
+  assert.equal(await find(root), join(dataDir, 'py.exe'));
+  clearWindowsHelperCache();
+  assert.equal(await find(), join(root, 'py.exe'));
+  env.PATHEXT = '.cmd';
+  assert.equal(await find(), '');
+});
+
+test('async Windows reads share the token cache and discard stale in-flight cache writes', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { root, paths } = makeSandbox(t);
+  paths.useTokenKeyring = true;
+  clearWindowsHelperCache();
+  clearActiveTokenCache();
+  t.after(clearWindowsHelperCache);
+  t.after(clearActiveTokenCache);
+  const env = { PATH: root, PATHEXT: '.EXE', SystemRoot: root };
+  const opts = { runtime: 'win32', allowWindowsKeyringRead: true };
+  const writeHelper = raw => writeFileSync(join(root, 'python.exe'),
+    '#!/bin/sh\necho CRED_B64:' + Buffer.from(raw).toString('base64') + '\n', { mode: 0o700 });
+  writeHelper('first');
+  const pending = readActiveTokenRawAsync(paths, env, opts);
+  clearActiveTokenCache();
+  assert.equal((await pending).raw, 'first');
+  writeHelper('second');
+  assert.equal((await readActiveTokenRawAsync(paths, env, opts)).raw, 'second');
+  writeHelper('third');
+  assert.equal(readActiveTokenRaw(paths, env, opts).raw, 'second');
+  assert.equal((await readActiveTokenRawAsync(paths, env, { ...opts, bypassCache: true })).raw, 'third');
+});
 
 test('Windows helper resolution excludes the working directory, links and unsafe PATH entries', (t) => {
   const { root, dataDir, geminiDir } = makeSandbox(t);
